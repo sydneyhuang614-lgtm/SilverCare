@@ -31,6 +31,33 @@ interface ExecutionContext {
 const worker = {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
+    if(url.pathname==="/api/care"){
+      const reply=(status:number,data:unknown={})=>Response.json(data,{status,headers:{"Cache-Control":"no-store"}});
+      if(request.method!=="POST"||request.headers.get("Origin")!==url.origin)return reply(403);
+      if(Number(request.headers.get("Content-Length"))>32000)return reply(413);
+      const body=await request.json().catch(()=>null) as {token:string;action:string;payload:string;previous:string}|null;
+      if(!body||typeof body.token!=="string"||!/^\w{64}$/.test(body.token))return reply(400);
+      const id=Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(body.token))),v=>v.toString(16).padStart(2,"0")).join("");
+      const now=Date.now(),end=now+7*86400000;
+      const db=env.DB;
+      if(body.action==="read"){
+        const row=await db.prepare("SELECT payload FROM care_rooms WHERE id=? AND expires>?").bind(id,now).first();
+        return row?reply(200,row):reply(404);
+      }
+      if(body.action==="remove"){
+        await db.prepare("DELETE FROM care_rooms WHERE id=?").bind(id).run();
+        return reply(200);
+      }
+      if(typeof body.payload!=="string"||body.payload.length>14000)return reply(400);
+      const stmt=body.action==="create"
+        ?db.prepare("INSERT OR IGNORE INTO care_rooms(id,payload,expires) VALUES(?,?,?)").bind(id,body.payload,end)
+        :body.action==="write"&&typeof body.previous==="string"
+        ?db.prepare("UPDATE care_rooms SET payload=?,expires=? WHERE id=? AND payload=? AND expires>?").bind(body.payload,end,id,body.previous,now):null;
+      if(!stmt)return reply(400);
+      const result=await stmt.run();
+      if(body.action==="create")ctx.waitUntil(db.prepare("DELETE FROM care_rooms WHERE expires<=?").bind(now).run());
+      return reply(result.meta.changes?200:409);
+    }
 
     if (url.pathname === "/api/family-message" && request.method === "GET") {
       const latest = await env.DB.prepare("SELECT message, created_at AS createdAt FROM family_messages ORDER BY id DESC LIMIT 1").first<{ message: string; createdAt: string }>();
@@ -119,4 +146,3 @@ const worker = {
 };
 
 export default worker;
-

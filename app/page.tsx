@@ -1,6 +1,57 @@
 "use client";
 import { useEffect, useRef, useState } from "react";
 
+
+type DayRecord={mood?:"happy"|"calm"|"low";earned?:string[];status?:"safe"|"help"|"rest"; time?:string; heart?:boolean; exercise?:boolean; medicine?:boolean};
+type Journal=Record<string,DayRecord>;
+function dayKey(offset=0){
+ const date=new Date();date.setDate(date.getDate()+offset);
+ return [date.getFullYear(),String(date.getMonth()+1).padStart(2,"0"),String(date.getDate()).padStart(2,"0")].join("-");
+}
+const careKey="warmday.care.v1";
+function labelFor(status:DayRecord["status"],english:boolean){
+ return status==="safe"?(english?"Checked in":"已報平安"):status==="help"?(english?"Help requested":"需要幫忙"):status==="rest"?(english?"Resting":"休息中"):(english?"No record":"尚無紀錄");
+}
+
+type Shared={days:Journal;growth:number;profile?:{seniorName:string;caregiverName:string;medicineTime:string;jokeStyle:string}};
+const roomKey="warmday.pair.v1";
+async function transfer(code:string,action:"create"|"remove"|"read"|"write",merge?:(v:Shared)=>Shared){
+  const bytes=new TextEncoder().encode(code);
+  const token=Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",bytes)),v=>v.toString(16).padStart(2,"0")).join("");
+  const key=await crypto.subtle.importKey("raw",bytes,"AES-GCM",false,["encrypt","decrypt"]);
+  async function call(op:string,payload="",previous=""){
+    const r=await fetch("/api/care",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({action:op,token,payload,previous}),signal:AbortSignal.timeout(10000)});
+    if(!r.ok)throw Error(String(r.status));
+    return (await r.json()).payload as string;
+  }
+  if(action==="remove"){await call("remove");return}
+  for(let attempt=0;attempt<3;attempt++){
+    let data:Shared={days:{},growth:0},prior="";
+    if(action!=="create"){
+      prior=await call("read");
+      const buf=Uint8Array.from(atob(prior),c=>c.charCodeAt(0));
+      data=JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({name:"AES-GCM",iv:buf.slice(0,12)},key,buf.slice(12))));
+    }
+    if(!merge)return data;
+    data=merge(data);
+    const iv=crypto.getRandomValues(new Uint8Array(12));
+    const encrypted=await crypto.subtle.encrypt({name:"AES-GCM",iv},key,new TextEncoder().encode(JSON.stringify(data)));
+    try{await call(action,btoa(String.fromCharCode(...iv,...new Uint8Array(encrypted))),prior);return data}
+    catch(e){if(String(e)!=="Error: 409"||action==="create")throw e}
+  }
+  throw Error("Conflict");
+}
+function grow(saved:Shared,key:string,change:DayRecord){
+ const days={...saved.days},before=days[key]||{};
+ const next={...before,...change};
+ const events=["status","exercise","heart","mood"] as const;
+ const earned=events.filter(k=>next[k]&&!before.earned?.includes(k));
+ next.earned=[...(before.earned||[]),...earned];
+ days[key]=next;
+ for(const date in days)if(date<dayKey(-6))delete days[date];
+ return {...saved,days,growth:(saved.growth||0)+earned.length};
+}
+
 const jokes = [
   "有一位農夫叫阿華，他的夢想是擁有一片自己的——阿華田！",
   "拔罐師傅最容易犯什麼罪？你拔我罐罪！",
@@ -82,12 +133,101 @@ export default function Home() {
   const [introStep, setIntroStep] = useState<number|null>(null);
   const [callOpen, setCallOpen] = useState(false);
   const [lineStatus, setLineStatus] = useState<"idle"|"sending"|"sent"|"failed">("idle");
-  const [profile,setProfile]=useState({seniorName:"王奶奶",caregiverName:"小芳",medicineTime:"08:00",jokeStyle:"諧音笑話"});
+  const [profile,setProfile]=useState({seniorName:"王奶奶",caregiverName:"小芳",medicineTime:"08:00",jokeStyle:"全部隨機"});
   const [sosHolding,setSosHolding]=useState(false);
   const sosTimer=useRef<number|null>(null);
   const speechSession = useRef(0);
   const recordedAudio = useRef<HTMLAudioElement|null>(null);
-  const t = copy[language];
+
+  const [journal,setJournal]=useState<Journal>({});
+  const [today,setToday]=useState("");
+  const [storageError,setStorageError]=useState(false);
+  const [clock,setClock]=useState("");
+  const [room,setRoom]=useState("");
+  const [draft,setDraft]=useState("");
+  const [growth,setGrowth]=useState(0);
+  const [issue,setIssue]=useState(false);
+  const [busy,setBusy]=useState(false);
+  const [connected,setConnected]=useState(false);
+  const pending=useRef(Promise.resolve());
+  const currentRoom=useRef("");
+  const [copied,setCopied]=useState(false);
+  const retry=useRef<Array<(v:Shared)=>Shared>>([]);
+  const failed=useRef(false);
+  function show(data:Shared,refreshProfile=false){
+    setGrowth(data.growth||0);setJournal(data.days);
+    if(data.profile&&(refreshProfile||role==="senior"))setProfile(data.profile);
+  }
+  function localData():Shared{return JSON.parse(localStorage.getItem(careKey)||'{"days":{},"growth":0}')}
+  useEffect(()=>{
+    function refresh(){
+      try{
+        const code=localStorage.getItem(roomKey)||"";
+        currentRoom.current=code;setRoom(code);
+        show(localData(),true);
+      }catch{setStorageError(true)}
+    }
+    function tick(){setToday(dayKey());setClock(new Date().toTimeString().slice(0,5))}
+    function receive(e:StorageEvent){if(e.key===careKey||e.key===roomKey)refresh()}
+    refresh();tick();window.addEventListener("storage",receive);
+    const timer=setInterval(tick,15000);
+    return ()=>{clearInterval(timer);window.removeEventListener("storage",receive)};
+  },[]);
+  function save(data:Shared,refresh=false){
+    show(data,refresh);
+    try{localStorage.setItem(careKey,JSON.stringify(data));setStorageError(false);return true}
+    catch{setStorageError(true);return false}
+  }
+  function queue(code:string,merge?:(v:Shared)=>Shared){
+    pending.current=pending.current.then(async()=>{
+      if(currentRoom.current!==code)return;
+      if(failed.current){if(merge)retry.current.push(merge);return}
+      const data=await transfer(code,merge?"write":"read",merge);
+      if(data&&currentRoom.current===code){
+        save(data);setIssue(false);setConnected(true);
+      }
+    }).catch(error=>{if(currentRoom.current===code){if(String(error)==="Error: 404"){currentRoom.current="";setRoom("");setConnected(false);localStorage.removeItem(roomKey);retry.current=[];setIssue(true);return}setIssue(true);if(merge){retry.current.push(merge);failed.current=true}}});
+  }
+  useEffect(()=>{
+    if(!room)return;
+    queue(room);
+    const t=setInterval(()=>{if(!document.hidden&&!failed.current)queue(room)},15000);
+    return ()=>clearInterval(t);
+  },[room,role]);
+  async function pair(action:"create"|"read"|"remove"){
+    setBusy(true);
+    try{
+      const code=action==="create"?crypto.randomUUID().replaceAll("-",""):action==="remove"?room:draft.trim().toLowerCase();
+      if(!/^[a-f0-9]{32}$/.test(code))throw Error();
+      await pending.current;
+      const data=await transfer(code,action,action==="create"?()=>({...localData(),profile}):undefined);
+      const next=action==="remove"?"":code;
+      if(next)localStorage.setItem(roomKey,next);else localStorage.removeItem(roomKey);
+      currentRoom.current=next;setRoom(next);retry.current=[];setCopied(false);setDraft("");failed.current=false;
+      if(data)save(data,true);
+      setIssue(false);setConnected(!!next);
+    }catch{setIssue(true)}finally{setBusy(false)}
+  }
+  function updateCare(change:DayRecord={},saveProfile=false){
+    const key=dayKey();setToday(key);
+    const merge=(data:Shared)=>saveProfile?{...data,profile}:grow(data,key,change);
+    let prior:Shared={days:journal,growth};
+    try{prior=localData()}catch{}
+    const ok=save(merge(prior));
+    if(room)queue(room,merge);
+    return ok;
+  }
+  function mark(status:DayRecord["status"]){
+    updateCare({status,time:new Date().toTimeString().slice(0,5),heart:false});
+  }
+  const entry=journal[today]||{};
+  const english=language==="en";
+  const contact=english&&profile.caregiverName==="小芳"?"Sophia":profile.caregiverName;
+  const noticeId=useRef(0);
+  useEffect(()=>{if(completedExercises.length)updateCare({exercise:true})},[completedExercises.length]);
+  useEffect(()=>{setCompletedExercises([])},[today]);
+
+  const t:{hello:string;ask:string;safe:string;safeHint:string;help:string;noForm:string;noFormHint:string} = {...copy[language],hello:profile.seniorName==="王奶奶"?copy[language].hello:english?"Good morning, "+profile.seniorName+"!":profile.seniorName+"，早安！"};
   const localizedHelpChoices = language === "en" ? ["I feel unwell", "I'm feeling down", "I want my family"] : helpChoices;
   const exercise = exercises[exerciseIndex];
   const exerciseText = language === "en" ? englishExercises[exerciseIndex] : exercise;
@@ -186,16 +326,22 @@ export default function Home() {
   }
   function switchRole() { setRole(role === "senior" ? "family" : "senior"); setMode("home"); }
   async function notifyLine(type:"safe"|"help",detail="") {
-    setLineStatus("sending");
+    const id=++noticeId.current;setLineStatus("sending");
     try {
-      const response=await fetch("/api/line/notify",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({type,detail})});
-      setLineStatus(response.ok?"sent":"failed");
-    } catch { setLineStatus("failed"); }
+      const response=await fetch("/api/line/notify",{method:"POST",headers:{"Content-Type":"application/json"},signal:AbortSignal.timeout(12000),body:JSON.stringify({type,detail})});
+      const result=await response.json(); if(id===noticeId.current)setLineStatus(response.ok&&result.ok===true?"sent":"failed");
+    } catch { if(id===noticeId.current)setLineStatus("failed"); }
   }
-  function chooseRandomJoke() { setJokeIndex(current=>{if(jokes.length<2)return 0;let next=current;while(next===current)next=Math.floor(Math.random()*jokes.length);return next}); }
-  function reportSafe() { setResting(false); setHelpReason(""); chooseRandomJoke(); setMode("done"); void notifyLine("safe"); }
-  function takeRest() { setResting(true); setHelpReason(""); setMode("done"); }
-  function requestHelp(value:string) { setResting(false); setHelpReason(value); setMode("done"); void notifyLine("help",value); }
+  function chooseRandomJoke(){
+    setJokeIndex(current=>{
+      const pool=profile.jokeStyle==="生活笑話"?[2,6,7,8,9]:profile.jokeStyle==="諧音笑話"?[0,1,3,4,5]:jokes.map((_,i)=>i);
+      const choices=pool.filter(i=>i!==current);
+      return choices[Math.floor(Math.random()*choices.length)];
+    });
+  }
+  function reportSafe() { mark("safe"); setResting(false); setHelpReason(""); chooseRandomJoke(); setMode("done"); void notifyLine("safe"); }
+  function takeRest() { mark("rest"); setResting(true); setHelpReason(""); setMode("done"); }
+  function requestHelp(value:string) { mark("help"); setResting(false); setHelpReason(value); setMode("done"); void notifyLine("help",value); }
   function startSos(){if(sosTimer.current)return;setSosHolding(true);sosTimer.current=window.setTimeout(()=>{sosTimer.current=null;setSosHolding(false);if("vibrate" in navigator)navigator.vibrate([180,80,180]);requestHelp(language==="en"?"Emergency help requested":"緊急求助")},3000)}
   function cancelSos(){if(sosTimer.current){window.clearTimeout(sosTimer.current);sosTimer.current=null}setSosHolding(false)}
   function chooseCard(index:number){if(selectedCards.includes(index)||matchedCards.includes(index)||selectedCards.length===2)return;const next=[...selectedCards,index];setSelectedCards(next);if(next.length===2){if(memoryCards[next[0]]===memoryCards[next[1]]){window.setTimeout(()=>{setMatchedCards(current=>[...current,...next]);setSelectedCards([])},450)}else{window.setTimeout(()=>setSelectedCards([]),850)}}}
@@ -206,6 +352,9 @@ export default function Home() {
   }
   function finishIntro(){window.localStorage.setItem("warmday-intro-seen","yes");setIntroStep(null)}
 
+  const night=!!clock&&(clock>="18:00"||clock<"06:00");
+  useEffect(()=>{document.documentElement.classList.toggle("evening",night)},[night]);
+  if(clock&&(night||clock>="12:00"))t.hello=english?(night?"Good evening!":"Good afternoon!"):profile.seniorName+(night?"，晚上好！":"，午安！");
   if (!loggedIn) return <main className="login-page">
     <section className="login-panel">
       <div className="login-brand"><span>暖</span><strong>暖日 <small>WarmDay</small></strong></div>
@@ -226,33 +375,55 @@ export default function Home() {
       <div className="senior-brand"><span>暖</span><div><strong>暖日 WarmDay</strong><small>{language==="en"?(role === "senior" ? "Your caring wellness companion" : "Family Care Center"):(role === "senior" ? "您的貼心健康管家" : "家人照顧者中心")}</small></div></div>
       <div className="header-tools"><div className="font-tools" aria-label="Adjust font size"><button onClick={() => setFontSize(Math.max(.9,fontSize-.1))}>A−</button><span>{language==="en"?"Text":"字體"}</span><button onClick={() => setFontSize(Math.min(1.3,fontSize+.1))}>A＋</button></div><div className="language-tools"><button className={language === "zh" ? "selected" : ""} onClick={() => setLanguage("zh")}>中文</button><button className={language === "en" ? "selected" : ""} onClick={() => setLanguage("en")}>English</button></div><button className="family-entry" onClick={switchRole}><span>{role === "senior" ? "家" : "伴"}</span>{language==="en"?(role === "senior" ? "Family" : "Senior view"):(role === "senior" ? "家人模式" : "回長輩端")}</button><button className="logout-button" onClick={()=>setLoggedIn(false)}>{language==="en"?"Log out":"登出"}</button></div>
     </header>
+    <details className="pairing"><summary>{english?"Family pairing":"家人配對"} · {issue?(english?"Check connection":"請檢查連線"):room?(connected?(english?"Connected":"已連線"):"…"):(english?"This device":"僅此裝置")}</summary>
+      <p>{english?"Only share with trusted family. The code grants read and edit access to seven days of activity, mood, hearts, garden and preferences. Expires after seven days without changes.":"配對碼只給信任的家人。持有者可讀寫七日活動、心情、愛心、花園與設定。連續七天未更新後配對失效。"}</p>
+      {room?<>{role==="senior"&&<><input aria-label="Pairing code" readOnly value={room} onFocus={e=>e.target.select()}/><button onClick={async()=>{try{await navigator.clipboard.writeText(room);setCopied(true)}catch{setCopied(false)}}}>{copied?(english?"Copied":"已複製"):(english?"Copy private code":"複製私人配對碼")}</button></>}
+      <button disabled={busy} onClick={()=>{if(confirm(english?"Erase shared copy and stop syncing on both devices? Local copies remain.":"刪除雲端副本並中止雙方同步？各裝置仍保留本機紀錄。"))pair("remove")}}>{english?"End pairing":"解除配對"}</button></>:role==="senior"?<button disabled={busy} onClick={()=>pair("create")}>{english?"Share my records and create code":"同意分享並建立配對碼"}</button>:<><input aria-label="Pairing code" autoComplete="off" value={draft} placeholder={english?"Paste senior’s code":"貼上長輩的配對碼"} onChange={e=>setDraft(e.target.value)}/><button disabled={busy||!draft} onClick={()=>{if(confirm(english?"Replace this browser’s care records with the senior’s records?":"使用長輩的資料取代此瀏覽器的陪伴紀錄與設定？"))pair("read")}}>{english?"Pair":"確認配對"}</button></>}
+    </details>
+    {issue&&<div className="warm-note" role="alert">{english?"Sync unavailable. Check the code and network.":"同步未完成，請確認配對碼及網路。"}{room&&<button onClick={()=>{failed.current=false;const tasks=retry.current.splice(0);tasks.forEach(fn=>queue(room,fn));queue(room)}}>{english?"Retry":"重試"}</button>}</div>}
 
-    {role === "family" ? <FamilyView language={language} profile={profile} onProfileChange={setProfile} onBack={switchRole} onSendMessage={setFamilyMessage}/> : <>
+    {storageError&&<p role="alert">{english?"Changes only kept temporarily":"瀏覽器無法儲存，資料僅暫時保留"}</p>}
+    {role==="senior"&&entry.heart&&<div role="status" className="warm-note">♥ {contact}{english?" saw your check-in!":"看到你的平安報到了！"}</div>}
+    {role === "family" ? <FamilyView journal={journal} today={today} updateCare={updateCare} language={language} profile={profile} onProfileChange={setProfile} onBack={switchRole} onSendMessage={setFamilyMessage}/> : <>
       {mode === "home" && <section className="senior-home">
-        <div className="greeting"><p>{language==="en"?"August 20 · Thursday":"8 月 20 日・星期四"}</p><h1>{t.hello}</h1><h2>{t.ask}</h2><button className="gentle-voice" onClick={() => language==="en"?playRecordedVoice("/audio/warmday/greeting-en.mp3",`${t.hello} ${t.ask}`):playRecordedVoice("/audio/warmday/greeting-gemini-v1.wav",`${t.hello}${t.ask}`)}>🔊 {language==="en"?"Read aloud":"自然女聲朗讀"}</button><div className="voice-speed" aria-label="Voice speed"><span>{language==="en"?"Voice speed":"系統語音速度"}</span>{([['slow',language==="en"?'Slow':'慢慢說'],['normal',language==="en"?'Normal':'一般速度'],['quick',language==="en"?'A little faster':'稍快一點']] as const).map(([value,label])=><button key={value} className={voiceRate===value?'selected':''} onClick={()=>setVoiceRate(value)}>{label}</button>)}</div></div>
-        <section className="companion-card" aria-label={language==="en"?"Today's companion message":"今日陪伴卡"}><div className="companion-avatar">芳</div><div><p>{language==="en"?"Today's companion · Daughter Sophia":"今天的陪伴・女兒小芳"}</p><h2>「{language==="en"?"Mom, it is a little cool this morning. Remember to wear another layer. I will call you tonight.":familyMessage}」</h2><small>{language==="en"?"No need to reply. Just listen and take your time.":"不用回覆，聽到就好。"}</small></div><button onClick={()=>playRecordedVoice(familyAudioPath(familyMessage),`小芳說：${familyMessage}`)}>▶ {language==="en"?"Listen to Sophia":"聽小芳說"}</button></section>
-        <div className="one-tap-actions"><button className="checkin-button" onClick={reportSafe}><span className="mic-circle">✓</span><span><strong>{t.safe}</strong><small>{t.safeHint}</small></span><b>›</b></button><button className="help-button" onClick={() => setMode("checkin")}><span>♥</span><strong>{t.help}</strong></button><button className="call-family-button" onClick={()=>setCallOpen(true)}><span>☎</span><strong>{language==="en"?"Call Sophia":"打給小芳"}</strong><small>{language==="en"?"One tap to contact family":"一按就能聯絡家人"}</small></button></div><button className="rest-today" onClick={takeRest}>☁ {language==="en"?"I want to rest today, and that's okay":"今天想休息，不做也沒關係"}</button>
+        <div className="greeting"><p>{today}</p><h1>{t.hello}</h1><h2>{t.ask}</h2><button className="gentle-voice" onClick={() => night||clock>="12:00"||profile.seniorName!=="王奶奶"?speak(t.hello+t.ask,false):language==="en"?playRecordedVoice("/audio/warmday/greeting-en.mp3",`${t.hello} ${t.ask}`):playRecordedVoice("/audio/warmday/greeting-gemini-v1.wav",`${t.hello}${t.ask}`)}>🔊 {language==="en"?"Read aloud":"自然女聲朗讀"}</button><div className="voice-speed" aria-label="Voice speed"><span>{language==="en"?"Voice speed":"系統語音速度"}</span>{([['slow',language==="en"?'Slow':'慢慢說'],['normal',language==="en"?'Normal':'一般速度'],['quick',language==="en"?'A little faster':'稍快一點']] as const).map(([value,label])=><button key={value} className={voiceRate===value?'selected':''} onClick={()=>setVoiceRate(value)}>{label}</button>)}</div></div>
+        <section className="companion-card" aria-label={language==="en"?"Today's companion message":"今日陪伴卡"}><div className="companion-avatar">芳</div><div><p>{language==="en"?`Today's companion · ${contact}`:`今天的陪伴・${contact}`}</p><h2>「{language==="en"?"Mom, it is a little cool this morning. Remember to wear another layer. I will call you tonight.":familyMessage}」</h2><small>{language==="en"?"No need to reply. Just listen and take your time.":"不用回覆，聽到就好。"}</small></div><button onClick={()=>playRecordedVoice(familyAudioPath(familyMessage),`${contact}說：${familyMessage}`)}>▶ {language==="en"?`Listen to ${contact}`:`聽${contact}說`}</button></section>
+        <div className="one-tap-actions"><button className="checkin-button" onClick={reportSafe}><span className="mic-circle">✓</span><span><strong>{t.safe}</strong><small>{t.safeHint}</small></span><b>›</b></button><button className="help-button" onClick={() => setMode("checkin")}><span>♥</span><strong>{t.help}</strong></button><button className="call-family-button" onClick={()=>setCallOpen(true)}><span>☎</span><strong>{language==="en"?`Call ${contact}`:`打給${contact}`}</strong><small>{language==="en"?"One tap to contact family":"一按就能聯絡家人"}</small></button></div><button className="rest-today" onClick={takeRest}>☁ {language==="en"?"I want to rest today, and that's okay":"今天想休息，不做也沒關係"}</button>
         <button className={sosHolding?"sos-hold holding":"sos-hold"} onPointerDown={startSos} onPointerUp={cancelSos} onPointerLeave={cancelSos} onPointerCancel={cancelSos} onKeyDown={event=>{if(event.key==="Enter"||event.key===" ")startSos()}} onKeyUp={cancelSos} onContextMenu={event=>event.preventDefault()}><span>＋</span><strong>{language==="en"?(sosHolding?"Keep holding…":"Hold 3 seconds for emergency help"):(sosHolding?"請繼續按住…":"緊急求助・長按 3 秒")}</strong><small>{language==="en"?"Release to cancel":"放開就會取消，避免誤觸"}</small></button>
         <div className="voice-tip"><span>🌿</span><p><strong>{t.noForm}</strong><br/>{t.noFormHint}</p></div>
-        <section className="today-simple"><div className="today-title"><div><p>{language==="en"?"Today's gentle reminders":"今天的小提醒"}</p><h2>{language==="en"?"Three simple things":"簡單三件事"}</h2></div><span>{language==="en"?"Completed":"已完成"} {1+(completedExercises.length===exercises.length?1:0)}／3</span></div><div className="simple-tasks"><article className="simple-task task-done"><span>✓</span><div><time>08:00</time><h3>{language==="en"?"Take medicine after breakfast":"早餐後吃藥"}</h3></div><b>{language==="en"?"Done":"已完成"}</b></article><article className="simple-task"><span>{language==="en"?"BP":"壓"}</span><div><time>09:30</time><h3>{language==="en"?"Check blood pressure":"量一次血壓"}</h3></div><b>{language==="en"?"Later":"等等做"}</b></article><button className={completedExercises.length===exercises.length?"simple-task exercise-task task-done":"simple-task exercise-task"} onClick={()=>setExerciseOpen(true)}><span>{completedExercises.length===exercises.length?"✓":language==="en"?"Move":"動"}</span><div><time>15:00</time><h3>{language==="en"?"Gentle stretches":"伸展運動"}</h3></div><b>{completedExercises.length===exercises.length?(language==="en"?"Done":"已完成"):(language==="en"?`${completedExercises.length} of ${exercises.length} exercises`:`${completedExercises.length}／${exercises.length} 個動作 ›`)}</b></button></div></section>
+        <section className="garden">
+          <div><span aria-hidden="true">{["🪴","🌱","🌿","🌷","🌻"][Math.min(4,growth)]}</span><div><h2>{english?"My little garden":"暖日小花園"}</h2><p>{english?"Check-ins, moods, stretches and hearts help it grow. Rest anytime.":"報到、心情、伸展和愛心都能養花。休息也不會枯萎。"}</p></div></div>
+          <p>{english?"Sunshine collected":"累積陽光"} ☀ {growth}　{growth>=4?"🌼 × "+Math.floor(growth/4):""}</p>
+          <h3>{english?"How do you feel? Optional":"今天心情如何？想說再選就好"}</h3>
+          <div className="moods">{(["happy","calm","low"] as const).map((m,i)=><button key={m} aria-pressed={entry.mood===m} onClick={()=>updateCare({mood:m})}>{["😊","😌","😔"][i]} {(english?["Happy","Calm","Low"]:["開心","平靜","低落"])[i]}</button>)}</div>
+        </section>
+        <section className="today-simple"><div className="today-title"><div><p>{language==="en"?"Today's gentle reminders":"今天的小提醒"}</p><h2>{language==="en"?"Three simple things":"簡單三件事"}</h2></div><span>{language==="en"?"Completed":"已完成"} {Number(!!entry.medicine)+(completedExercises.length===exercises.length?1:0)}／3</span></div><div className="simple-tasks"><button className={"simple-task exercise-task"+(entry.medicine?" task-done":"")} onClick={()=>updateCare({medicine:!entry.medicine})}><span>{entry.medicine?"✓":"+"}</span><div><time>{profile.medicineTime}</time><h3>{english?"Medication":"用藥紀錄"}</h3></div><b>{entry.medicine?(english?"Recorded · Undo":"已記錄，按此取消"):clock>=profile.medicineTime?(english?"Time to check":"時間到了，請確認"):(english?"Not recorded":"尚未記錄")}</b></button><article className="simple-task"><span>{language==="en"?"BP":"壓"}</span><div><time>09:30</time><h3>{language==="en"?"Check blood pressure":"量一次血壓"}</h3></div><b>{language==="en"?"Later":"等等做"}</b></article><button className={completedExercises.length===exercises.length?"simple-task exercise-task task-done":"simple-task exercise-task"} onClick={()=>setExerciseOpen(true)}><span>{completedExercises.length===exercises.length?"✓":language==="en"?"Move":"動"}</span><div><time>15:00</time><h3>{language==="en"?"Gentle stretches":"伸展運動"}</h3></div><b>{completedExercises.length===exercises.length?(language==="en"?"Done":"已完成"):(language==="en"?`${completedExercises.length} of ${exercises.length} exercises`:`${completedExercises.length}／${exercises.length} 個動作 ›`)}</b></button></div></section>
         <section className={tipOpen?"daily-tip open":"daily-tip"}><span className="tip-mark">{language==="en"?"Tip":"知"}</span><div><p>{language==="en"?"Today's wellness tip":"今天懂一點"}</p><h3>{language==="en"?"Move your ankles before standing after sitting":"坐久了，起身前先動動腳踝"}</h3>{tipOpen&&<div className="tip-detail">{language==="en"?"Gently circle each ankle a few times. Hold the chair and stand up slowly.":"雙腳輪流輕輕轉動幾圈，準備站起時扶穩椅子，慢慢來就好。"}<small>{language==="en"?"General wellness reminder. Follow medical advice if you feel unwell.":"一般生活提醒；若有不適，請依醫療人員建議。"}</small></div>}</div><button onClick={()=>setTipOpen(!tipOpen)}>{tipOpen?(language==="en"?"Close":"收起"):(language==="en"?"View":"看一下")}</button></section>
         <section className="memory-entry"><span>{language==="en"?"Play":"玩"}</span><div><p>{language==="en"?"A little memory moment":"回憶小時光"}</p><h3>{language==="en"?"Would you like a gentle matching game?":"今天要不要輕鬆配對？"}</h3><small>{language==="en"?"No score and no timer. It is okay not to play.":"沒有分數、沒有倒數，不想玩也沒關係。"}</small></div><button onClick={()=>setGameOpen(true)}>{language==="en"?"Play":"玩一下"}</button></section>
-        <footer className="safe-footer"><span>♥</span><p>{language==="en"?"Your daughter Sophia is here with you":"女兒小芳正在陪伴您"}<br/><small>{language==="en"?"Last checked: Today at 08:15":"最近查看：今天 08:15"}</small></p><button>{language==="en"?"Call Sophia":"打電話給小芳"}</button></footer>
+        <footer className="safe-footer"><span>♥</span><p>{language==="en"?`${contact} is here with you`:`${contact}正在陪伴您`}<br/><small>{language==="en"?"Last checked: Today at 08:15":"最近查看：今天 08:15"}</small></p><button>{language==="en"?`Call ${contact}`:`打電話給${contact}`}</button></footer>
         <button className="dont-understand" onClick={()=>{setGuideOpen(true);playRecordedVoice("/audio/warmday/simple-help-natural.mp3","沒關係。我陪您慢慢看。綠色大按鈕是告訴家人您今天很好。紅色愛心按鈕是需要幫忙。")}}>？ {language==="en"?"I don't understand":"我看不懂"}</button>
         {guideOpen&&<div className="simple-help-overlay"><section><button className="exercise-close" onClick={()=>setGuideOpen(false)}>×</button><span className="help-big-mark">？</span><p>{language==="en"?"It's okay. We can go slowly.":"沒關係，我們慢慢來"}</p><h1>{language==="en"?"Choose just one thing today":"今天只要選一件事"}</h1><button className="guide-safe" onClick={()=>{setGuideOpen(false);reportSafe()}}>✓ {language==="en"?"I'm doing well today":"我今天很好"}</button><button className="guide-help" onClick={()=>{setGuideOpen(false);setMode("checkin")}}>♥ {language==="en"?"I need some help":"我需要幫忙"}</button><button className="guide-repeat" onClick={()=>playRecordedVoice("/audio/warmday/guide-repeat.mp3","綠色按鈕是我今天很好。愛心按鈕是我需要幫忙。")}>🔊 {language==="en"?"Say it again":"再說一次"}</button></section></div>}
-        {introStep!==null&&<div className="intro-overlay" role="dialog" aria-modal="true"><section><p>{language==="en"?`First visit · Step ${introStep+1} of 3`:`第一次使用・第 ${introStep+1} 步，共 3 步`}</p><div className="intro-symbol">{['✓','🔊','♥'][introStep]}</div><h1>{(language==="en"?['Tap once to reassure your family','Tap the speaker to hear it read gently','Tap “I need help” when you feel unwell']:['按一下，向家人報平安','按喇叭，就會溫柔唸給您聽','不舒服時，按「需要幫忙」'])[introStep]}</h1><h2>{(language==="en"?['One tap a day. No forms needed.','No need to read small text. Just listen slowly.','Your family will receive a message and check on you.']:['每天按一次就完成，不用填資料。','不用看小字，慢慢聽就好。','家人會收到訊息，再來關心您。'])[introStep]}</h2><button className="intro-next" onClick={()=>introStep<2?setIntroStep(introStep+1):finishIntro()}>{introStep<2?(language==="en"?'Next':'下一步'):(language==="en"?'Got it, start':'知道了，開始使用')}</button><button className="intro-skip" onClick={finishIntro}>{language==="en"?"Skip":"略過教學"}</button></section></div>}
-        {callOpen&&<div className="call-overlay" role="dialog" aria-modal="true"><section><button className="exercise-close" onClick={()=>setCallOpen(false)}>×</button><div className="call-avatar">芳</div><p>{language==="en"?"Contact family with one tap":"一鍵聯絡家人"}</p><h1>{language==="en"?"Ready to call Sophia":"準備打給小芳"}</h1><h2>{language==="en"?"Demo mode will not make a real call. The full version connects to your family's saved number.":"展示模式不會真的撥號；正式版本會連到家人設定的電話。"}</h2><button className="call-demo" onClick={()=>{setCallOpen(false);speak(language==="en"?'Sophia is ready to be contacted.':'已經為您準備聯絡小芳。')}}>☎ {language==="en"?"Confirm call":"確認聯絡小芳"}</button><button className="call-cancel" onClick={()=>setCallOpen(false)}>{language==="en"?"Not now":"先不用"}</button></section></div>}
+        {introStep!==null&&<div className="intro-overlay" role="dialog" aria-modal="true"><section><p>{language==="en"?`First visit · Step ${introStep+1} of 3`:`第一次使用・第 ${introStep+1} 步，共 3 步`}</p><div className="intro-symbol">{['✓','🔊','♥'][introStep]}</div><h1>{(language==="en"?['Tap once to reassure your family','Tap the speaker to hear it read gently','Tap “I need help” when you feel unwell']:['按一下，向家人報平安','按喇叭，就會溫柔唸給您聽','不舒服時，按「需要幫忙」'])[introStep]}</h1><h2>{(language==="en"?['One tap a day. No forms needed.','No need to read small text. Just listen slowly.','Check the LINE status. Call directly in emergencies.']:['每天按一次就完成，不用填資料。','不用看小字，慢慢聽就好。','請查看 LINE 傳送結果，緊急時請直接打電話。'])[introStep]}</h2><button className="intro-next" onClick={()=>introStep<2?setIntroStep(introStep+1):finishIntro()}>{introStep<2?(language==="en"?'Next':'下一步'):(language==="en"?'Got it, start':'知道了，開始使用')}</button><button className="intro-skip" onClick={finishIntro}>{language==="en"?"Skip":"略過教學"}</button></section></div>}
+        {callOpen&&<div className="call-overlay" role="dialog" aria-modal="true"><section><button className="exercise-close" onClick={()=>setCallOpen(false)}>×</button><div className="call-avatar">芳</div><p>{language==="en"?"Contact family with one tap":"一鍵聯絡家人"}</p><h1>{language==="en"?`Ready to call ${contact}`:`準備打給${contact}`}</h1><h2>{language==="en"?"Demo mode will not make a real call. The full version connects to your family's saved number.":"展示模式不會真的撥號；正式版本會連到家人設定的電話。"}</h2><button className="call-demo" onClick={()=>{setCallOpen(false);speak(language===`en`?`Demo only. No call was placed.`:`示範模式，未撥出電話。`)}}>☎ {language===`en`?"Confirm call":`確認聯絡${contact}`}</button><button className="call-cancel" onClick={()=>setCallOpen(false)}>{language==="en"?"Not now":"先不用"}</button></section></div>}
         {gameOpen&&<div className="game-overlay" role="dialog" aria-modal="true"><section className="memory-game"><button className="exercise-close" onClick={()=>setGameOpen(false)}>×</button><p>{language==="en"?"A little memory moment":"回憶小時光"}</p><h1>{language==="en"?"Find the matching old friends":"找找一樣的老朋友"}</h1><h2>{language==="en"?"Take your time. There is no time limit.":"慢慢翻，沒有時間限制。"}</h2><div className="memory-grid">{memoryCards.map((card,index)=>{const shown=selectedCards.includes(index)||matchedCards.includes(index);return <button key={index} className={shown?"memory-card shown":"memory-card"} onClick={()=>chooseCard(index)}><span>{shown?card:"？"}</span></button>})}</div>{matchedCards.length===memoryCards.length?<div className="memory-complete">☺ {language==="en"?"You found them all! So many familiar memories.":"都找到了！一起想起好多熟悉的東西。"}</div>:<small>{language==="en"?`Found ${matchedCards.length/2} of ${memoryCards.length/2} pairs`:`找到 ${matchedCards.length/2}／${memoryCards.length/2} 組`}</small>}<button className="memory-reset" onClick={()=>{setMatchedCards([]);setSelectedCards([])}}>{language==="en"?"Play again":"重新玩一次"}</button></section></div>}
         {exerciseOpen&&<div className="exercise-overlay" role="dialog" aria-modal="true" aria-label={language==="en"?"Gentle exercise guide":"伸展運動教學"}><section className="exercise-modal"><button className="exercise-close" onClick={()=>{setExerciseOpen(false);setExerciseRunning(false);setExerciseSeconds(10)}}>×</button><div className="exercise-image"><img src={exercise.image} alt={language==="en"?exerciseText.title:exercise.alt}/><div className="exercise-nav"><button disabled={exerciseIndex===0} onClick={()=>{setExerciseIndex(exerciseIndex-1);setExerciseSeconds(10);setExerciseRunning(false)}}>← {language==="en"?"Previous":"上一個"}</button><span>{completedExercises.includes(exerciseIndex)?`✓ ${language==="en"?"Done":"已完成"}`:`${exerciseIndex+1}／${exercises.length}`}</span><button disabled={exerciseIndex===exercises.length-1} onClick={()=>{setExerciseIndex(exerciseIndex+1);setExerciseSeconds(10);setExerciseRunning(false)}}>{language==="en"?"Next":"下一個"} →</button></div></div><div className="exercise-guide"><p>{language==="en"?`Today's gentle exercise · ${completedExercises.length} of ${exercises.length} completed`:`今日輕鬆運動・已完成 ${completedExercises.length}／${exercises.length}`}</p><h1>{exerciseText.title}</h1><h2>{exerciseText.hint}</h2>{(exerciseRunning||exerciseSeconds<10)&&<div className={exerciseRunning?"big-countdown ticking":"big-countdown"}><strong key={exerciseSeconds}>{exerciseSeconds===0?(language==="en"?"Done":"完成"):exerciseSeconds}</strong><small>{exerciseSeconds===0?(language==="en"?"Great job!":"做得很好！"):exerciseRunning?(language==="en"?"Hold gently":"慢慢保持"):(language==="en"?"Paused":"已暫停")}</small></div>}<ul>{exerciseText.steps.map(step=><li key={step}>{step}</li>)}</ul><div className="exercise-caution">{language==="en"?"Stop and rest immediately if you feel pain or dizziness.":"若感到疼痛或頭暈，請立即停止並休息。"}</div><div className="exercise-actions"><button onClick={()=>speak(`${exercise.voice}不舒服就馬上停止。`)}>🔊 {language==="en"?"Read aloud":"唸給我聽"}</button><button className="start-exercise" onClick={()=>{if(exerciseSeconds===0)setExerciseSeconds(10);setExerciseRunning(!exerciseRunning)}}>{exerciseRunning?(language==="en"?"Pause":"暫停"):exerciseSeconds===0?(language==="en"?"Do it again":"再做一次"):exerciseSeconds<10?(language==="en"?"Continue":"繼續"):(language==="en"?"Start 10 seconds":"開始 10 秒")}</button></div>{exerciseSeconds===0&&exerciseIndex<exercises.length-1&&<button className="next-after-complete" onClick={()=>{setExerciseIndex(exerciseIndex+1);setExerciseSeconds(10)}}>{language==="en"?"Great job, next exercise":"做得很好，下一個動作"} →</button>}</div></section></div>}
       </section>}
       {mode === "checkin" && <section className="checkin-screen"><div className="step-row"><button onClick={() => setMode("home")}>← {language==="en"?"Home":"回首頁"}</button><span>{language==="en"?"Need help":"需要幫忙"}</span></div><div className="question-card help-card-screen"><span className="question-icon">♥</span><p>{language==="en"?"We are here with you":"我們在這裡陪您"}</p><h1>{language==="en"?"How can we help?":"想要我們怎麼幫忙？"}</h1><h2>{language==="en"?"Choose the one that feels closest.":"只要選一個最接近的就好。"}</h2><div className="help-choice-grid">{localizedHelpChoices.map((choice,index)=><button key={choice} onClick={()=>requestHelp(choice)}><span>{["＋","☀","☎"][index]}</span><strong>{choice}</strong></button>)}</div></div></section>}
-      {mode === "done" && <section className="checkin-screen"><div className="complete-card"><div className={helpReason?"complete-mark caring":resting?"complete-mark resting":"complete-mark"}>{helpReason?"♥":resting?"☁":"✓"}</div><p>{language==="en"?(helpReason?"Your care message was sent":resting?"Take it slowly today":"Today's check-in is complete"):(helpReason?"關懷訊息已送出":resting?"今天慢慢來":"今日平安報到")}</p><h1>{language==="en"?(helpReason?"We hear you. We are here.":resting?"Okay, rest today":"Thank you. You did well today!"):(helpReason?"收到，我們陪著您":resting?"好的，今天休息一下":"收到，今天也辛苦了！")}</h1><h2>{language==="en"?(helpReason?`Sophia has been told: “${helpReason}”. She will check on you.`:resting?"Nothing is unfinished, and there are no lost points. Come back whenever you need WarmDay.":"Sophia now knows that everything is okay today."):(helpReason?`已告訴小芳：「${helpReason}」，她會來關心您。`:resting?"沒有未完成，也不會扣分。有需要時再回來找暖日。":"已經幫您告訴小芳，今天一切都好。")}</h2>{!resting&&lineStatus!=="idle"&&<div className={lineStatus==="failed"?"line-notice failed":"line-notice"}>{language==="en"?(lineStatus==="sending"?"Sending the LINE message…":lineStatus==="sent"?"✓ LINE message sent to Sophia":"LINE was not delivered. Please make sure the WarmDay official account has been added."):(lineStatus==="sending"?"LINE 通知傳送中…":lineStatus==="sent"?"✓ 已傳送 LINE 給小芳":"LINE 尚未送達，請確認已加入暖日官方帳號")}</div>}{helpReason?<div className="warm-note">{language==="en"?"Sit down and rest first. There is no need to hurry.":"現在先坐下休息，不用著急。"}</div>:resting?<div className="warm-note rest-note">{language==="en"?"You do not need to finish anything today. Go at your own pace.":"今天不需要完成任何事情，照自己的步調就好。"}</div>:<div className="joke-card"><div className="joke-label"><span>☺</span><strong>{language==="en"?"A smile for today":"今日笑一個"}</strong></div><p>{displayedJokes[jokeIndex]}</p><div className="joke-actions"><button onClick={()=>speak(jokes[jokeIndex],false)}>🔊 {language==="en"?"Read gently":"溫柔唸給我聽"}</button><button onClick={chooseRandomJoke}>{language==="en"?"Random joke":"隨機換一個"}</button></div></div>}<button className="home-return" onClick={()=>setMode("home")}>{language==="en"?"Back home":"回到首頁"}</button></div></section>}
+      {mode === "done" && <section className="checkin-screen"><div className="complete-card"><div className={helpReason?"complete-mark caring":resting?"complete-mark resting":"complete-mark"}>{helpReason?"♥":resting?"☁":"✓"}</div><h1>{labelFor(resting?"rest":helpReason?"help":"safe",english)}</h1>
+        {resting?<p>{english?"Take your time.":"今天慢慢來，好好休息。"}</p>:<div role="status" className="warm-note">
+        {lineStatus==="sent"?(english?"LINE accepted the message. Read status unknown.":"LINE 已接受訊息，尚未確認家人已讀。"):lineStatus==="failed"?(english?"Unable to confirm sending.":"無法確認是否送出，請直接聯絡家人。"):(english?"Sending via LINE…":"正在傳送 LINE…")}
+        {lineStatus==="failed"&&<button className="save-profile" onClick={()=>notifyLine(helpReason?"help":"safe",helpReason)}>{english?"Retry":"重新傳送"}</button>}</div>}
+        {helpReason?<div className="warm-note">{language==="en"?"For emergencies call local emergency services directly.":"緊急時請直接撥打當地緊急電話，勿等待回覆。"}</div>:resting?<div className="warm-note rest-note">{language==="en"?"You do not need to finish anything today. Go at your own pace.":"今天不需要完成任何事情，照自己的步調就好。"}</div>:<div className="joke-card"><div className="joke-label"><span>☺</span><strong>{language==="en"?"A smile for today":"今日笑一個"}</strong></div><p>{displayedJokes[jokeIndex]}</p><div className="joke-actions"><button onClick={()=>speak(jokes[jokeIndex],false)}>🔊 {language==="en"?"Read gently":"溫柔唸給我聽"}</button><button onClick={chooseRandomJoke}>{language==="en"?"Random joke":"隨機換一個"}</button></div></div>}<button className="home-return" onClick={()=>setMode("home")}>{language==="en"?"Back home":"回到首頁"}</button></div></section>}
     </>}
   </main>;
 }
 
-function FamilyView({language,profile,onProfileChange,onBack,onSendMessage}:{language:"zh"|"en";profile:{seniorName:string;caregiverName:string;medicineTime:string;jokeStyle:string};onProfileChange:(profile:{seniorName:string;caregiverName:string;medicineTime:string;jokeStyle:string})=>void;onBack:()=>void;onSendMessage:(message:string)=>void}) {
+function FamilyView({journal,today,updateCare,language,profile,onProfileChange,onBack,onSendMessage}:{journal:Journal;today:string;updateCare:(change:DayRecord,save?:boolean)=>boolean;language:"zh"|"en";profile:{seniorName:string;caregiverName:string;medicineTime:string;jokeStyle:string};onProfileChange:(profile:{seniorName:string;caregiverName:string;medicineTime:string;jokeStyle:string})=>void;onBack:()=>void;onSendMessage:(message:string)=>void}) {
   const en=language==="en";
+  const entry=journal[today]||{};
+  const label=labelFor(entry.status,en);
+  const days=Array.from({length:7},(_,i)=>dayKey(i-6));
+  const contact=en&&profile.caregiverName==="小芳"?"Sophia":profile.caregiverName;
   const [deviceName,setDeviceName]=useState("");
   const [connection,setConnection]=useState<"idle"|"connecting"|"connected"|"unsupported"|"failed">("idle");
   const [selectedMessage,setSelectedMessage]=useState("今天也要慢慢來喔，記得喝水。");
@@ -270,10 +441,14 @@ function FamilyView({language,profile,onProfileChange,onBack,onSendMessage}:{lan
     if(!bluetooth){setConnection("unsupported");return}setConnection("connecting");
     try{const device=await bluetooth.requestDevice({filters:[{services:["blood_pressure"]}],optionalServices:["blood_pressure"]});setDeviceName(device.name||(en?"Bluetooth monitor":"藍牙血壓計"));const server=await device.gatt?.connect();const service=await server?.getPrimaryService("blood_pressure");const characteristic=await service?.getCharacteristic("blood_pressure_measurement");await characteristic?.startNotifications();characteristic?.addEventListener("characteristicvaluechanged",handleMeasurement);setConnection("connected")}catch(error){if((error as Error).name==="NotFoundError")setConnection("idle");else setConnection("failed")}
   }
-  return <section className="family-dashboard"><div className="family-welcome"><div><p>{en?"Family caregiver view":"家人照顧者端"}</p><h1>{en?"Good morning, Sophia":"早安，小芳"}</h1><h2>{en?"Mom is doing well today. You do not need to keep checking the app.":"媽媽今天一切安好，不需要一直盯著 App。"}</h2></div><span className="all-good">✓ {en?"Checked in today":"今日已報平安"}</span></div><div className="family-grid"><article className="family-status main-status"><p>{en?"Wang Meili · Mom":"王美麗・媽媽"}</p><h2>{en?"Reported today at 08:12":"今天 08:12 已回報"}</h2><strong>「{en?"I am doing well today":"我今天很好"}」</strong><small>{en?"Checked in on all of the past 7 days":"最近 7 天皆有平安報到"}</small></article><article className="family-status"><p>{en?"Today's reminders":"今日提醒"}</p><h2>{en?"1 of 3 completed":"1／3 已完成"}</h2><div className="mini-progress"><i/></div><small>{en?"Gentle reminders only when needed":"不催促，只在需要時提醒"}</small></article><article className="family-status"><p>{en?"Latest blood pressure":"最近血壓"}</p><h2>{readings[0].sys} / {readings[0].dia}</h2><strong className="stable">{en?"Latest reading":"最新紀錄"}</strong><small>{readings[0].date}</small></article></div>
+  return <section className="family-dashboard"><div className="family-welcome"><div><p>{en?"Family caregiver view":"家人照顧者端"}</p><h1>{en?`Good morning, ${contact}`:`早安，${contact}`}</h1><h2>{en?"Pair devices above to share activity and hearts.":"上方「家人配對」可同步活動和愛心。"}</h2></div><span className="all-good">{label}</span></div>
+    <div className="family-grid"><article className="family-status main-status"><p>{profile.seniorName}</p><h2>{entry.time} {label}</h2>
+      {entry.mood&&<p>{en?"Mood":"心情"} · {({happy:en?"Happy":"開心",calm:en?"Calm":"平靜",low:en?"Low":"低落"})[entry.mood]}</p>}
+    {entry.status==="safe"&&<button className="save-profile" disabled={entry.heart} onClick={()=>updateCare({heart:true})}>♥ {entry.heart?(en?"Heart sent":"已回應"):(en?"Send a heart":"回個愛心")}</button>}</article>
+    <article className="family-status"><p>{profile.medicineTime} {en?"Medication":"用藥提醒"}</p><h2>{entry.medicine?(en?"Recorded":"已記錄"):(en?"No record":"尚無紀錄")}</h2></article><article className="family-status"><p>{en?"Blood pressure (demo before pairing)":"血壓（連線前為範例）"}</p><h2>{readings[0].sys} / {readings[0].dia}</h2><strong className="stable">{en?"Latest reading":"最新紀錄"}</strong><small>{readings[0].date}</small></article></div>
     <section className="pressure-panel"><div className="pressure-head"><div><p>{en?"Bluetooth blood pressure records":"藍牙血壓紀錄"}</p><h2>{en?"Every reading is shared with family automatically":"每一次測量，自動讓家人看見"}</h2><small>{en?"For daily records only. Contact a medical professional if you feel unwell.":"僅供日常紀錄；身體不適時請聯絡醫療人員。"}</small></div><button className={`connect-device ${connection}`} onClick={connectBloodPressure} disabled={connection==="connecting"||connection==="connected"}>{connection==="connecting"?(en?"Searching…":"正在尋找…"):connection==="connected"?`✓ ${en?"Connected":"已連接"} ${deviceName}`:(en?"＋ Connect monitor":"＋ 連接血壓計")}</button></div>{connection==="unsupported"&&<div className="device-message warning">{en?"This browser does not support Bluetooth. Please use a Web Bluetooth browser or the mobile app.":"此瀏覽器不支援藍牙連線，請使用支援 Web Bluetooth 的瀏覽器或手機 App。"}</div>}{connection==="failed"&&<div className="device-message warning">{en?"Unable to connect. Make sure Bluetooth is enabled and the monitor uses the standard blood pressure service.":"無法連線。請確認血壓計已開啟藍牙，且採用標準血壓服務。"}</div>}<div className="pressure-table"><div className="pressure-row pressure-labels"><span>{en?"Time":"測量時間"}</span><span>{en?"Systolic":"收縮壓"}</span><span>{en?"Diastolic":"舒張壓"}</span><span>{en?"Pulse":"脈搏"}</span></div>{readings.map(item=><div className="pressure-row" key={item.date}><strong>{item.date}</strong><span><b>{item.sys}</b> mmHg</span><span><b>{item.dia}</b> mmHg</span><span><b>{item.pulse||"—"}</b> bpm</span></div>)}</div></section>
-    <section className="weekly-trend"><div className="trend-head"><div><p>{en?"7-day overview":"最近七天"}</p><h2>{en?`${profile.seniorName}'s gentle wellness trend`:`${profile.seniorName}的安心趨勢`}</h2><small>{en?"Simple patterns, not scores or medical diagnosis.":"只看生活變化，不評分，也不是醫療診斷。"}</small></div><span>✓ {en?"Stable":"整體穩定"}</span></div><div className="trend-chart">{[72,84,76,91,68,88,82].map((value,index)=><div className="trend-day" key={index}><div className="trend-bar"><i style={{height:`${value}%`}}/></div><strong>{en?["Mon","Tue","Wed","Thu","Fri","Sat","Sun"][index]:["一","二","三","四","五","六","日"][index]}</strong><small>{index===4?(en?"Rest":"休息"):(en?"Checked in":"已報到")}</small></div>)}</div><div className="trend-summary"><span>♥ {en?"7 check-ins":"7 次報平安"}</span><span>壓 {en?"Blood pressure stable":"血壓平穩"}</span><span>動 {en?"2 exercise days":"運動 2 天"}</span></div></section>
-    <section className="personal-panel"><div><p>{en?"Personal companion settings":"個人化陪伴設定"}</p><h2>{en?"Make WarmDay feel familiar":"讓暖日更像家人做的"}</h2><small>{en?"Changes stay simple and can be adjusted anytime.":"只設定常用內容，之後隨時可以修改。"}</small></div><div className="personal-form"><label>{en?"Senior's preferred name":"長輩稱呼"}<input value={profile.seniorName} onChange={event=>{onProfileChange({...profile,seniorName:event.target.value});setProfileSaved(false)}}/></label><label>{en?"Family contact":"家人稱呼"}<input value={profile.caregiverName} onChange={event=>{onProfileChange({...profile,caregiverName:event.target.value});setProfileSaved(false)}}/></label><label>{en?"Medicine reminder":"吃藥提醒時間"}<input type="time" value={profile.medicineTime} onChange={event=>{onProfileChange({...profile,medicineTime:event.target.value});setProfileSaved(false)}}/></label><label>{en?"Favorite joke type":"喜歡的笑話"}<select value={profile.jokeStyle} onChange={event=>{onProfileChange({...profile,jokeStyle:event.target.value});setProfileSaved(false)}}><option value="諧音笑話">{en?"Wordplay":"諧音笑話"}</option><option value="生活笑話">{en?"Everyday jokes":"生活笑話"}</option><option value="全部隨機">{en?"Surprise me":"全部隨機"}</option></select></label></div><button className="save-profile" onClick={()=>setProfileSaved(true)}>{profileSaved?(en?"✓ Saved":"✓ 已儲存"):(en?"Save companion settings":"儲存陪伴設定")}</button></section>
+    <section className="weekly-trend"><div className="trend-head"><div><p>{en?"Last seven days":"最近七天"}</p><h2>{profile.seniorName} · {en?"Daily activity":"每日紀錄"}</h2><small>{en?"Latest status per day":"近七天的每日最後狀態"}</small></div></div>
+    {days.map(day=><div key={day} style={{display:"flex",justifyContent:"space-between",gap:8,flexWrap:"wrap",padding:"12px 0",borderBottom:"1px solid #d5e3db"}}><strong>{day.slice(5).replace("-","/")}</strong><span>{labelFor(journal[day]?.status,en)}</span><span>{journal[day]?.exercise?(en?"Stretch ✓":"伸展 ✓"):"—"}</span></div>)}</section>
+    <section className="personal-panel"><div><p>{en?"Personal companion settings":"個人化陪伴設定"}</p><h2>{en?"Make WarmDay feel familiar":"讓暖日更像家人做的"}</h2><small>{en?"Changes stay simple and can be adjusted anytime.":"只設定常用內容，之後隨時可以修改。"}</small></div><div className="personal-form"><label>{en?"Senior's preferred name":"長輩稱呼"}<input value={profile.seniorName} onChange={event=>{onProfileChange({...profile,seniorName:event.target.value});setProfileSaved(false)}}/></label><label>{en?"Family contact":"家人稱呼"}<input value={profile.caregiverName} onChange={event=>{onProfileChange({...profile,caregiverName:event.target.value});setProfileSaved(false)}}/></label><label>{en?"Medicine reminder":"吃藥提醒時間"}<input type="time" value={profile.medicineTime} onChange={event=>{onProfileChange({...profile,medicineTime:event.target.value});setProfileSaved(false)}}/></label><label>{en?"Favorite joke type":"喜歡的笑話"}<select value={profile.jokeStyle} onChange={event=>{onProfileChange({...profile,jokeStyle:event.target.value});setProfileSaved(false)}}><option value="諧音笑話">{en?"Wordplay":"諧音笑話"}</option><option value="生活笑話">{en?"Everyday jokes":"生活笑話"}</option><option value="全部隨機">{en?"Surprise me":"全部隨機"}</option></select></label></div><button className="save-profile" onClick={()=>setProfileSaved(updateCare({},true))}>{profileSaved?(en?"✓ Saved on device":"✓ 已儲存於本機"):(en?"Save companion settings":"儲存陪伴設定")}</button></section>
     <div className="family-lower"><article className="voice-message-panel"><div><p>{en?"Family voice message":"家人語音留言"}</p><h2>{en?"Let Mom hear a familiar, caring voice":"讓媽媽聽見熟悉的關心"}</h2><small>{en?"Choose a greeting and WarmDay will play it gently.":"選一句問候，暖日會用溫柔語音播放。"}</small></div><div className="quick-messages"><button className={selectedMessage.startsWith("今天")?"selected":""} onClick={()=>{setSelectedMessage("今天也要慢慢來喔，記得喝水。");setMessageSent(false)}}>{en?"Take it slowly today 🌿":"今天慢慢來 🌿"}</button><button className={selectedMessage.startsWith("晚上")?"selected":""} onClick={()=>{setSelectedMessage("晚上我再打電話給您，想您喔。");setMessageSent(false)}}>{en?"I'll call tonight ♥":"晚上打給您 ♥"}</button><button className={selectedMessage.startsWith("天氣")?"selected":""} onClick={()=>{setSelectedMessage("天氣有點涼，出門記得穿外套。");setMessageSent(false)}}>{en?"Remember your jacket":"記得穿外套"}</button></div><div className="message-preview">「{en?(selectedMessage.startsWith("今天")?"Take it slowly today, and remember to drink some water.":selectedMessage.startsWith("晚上")?"I will call you tonight. I miss you.":"It is a little cool. Remember your jacket when you go out."):selectedMessage}」</div><button className="send-voice-message" onClick={()=>{onSendMessage(selectedMessage);setMessageSent(true)}}>{messageSent?(en?"✓ Added to Mom's companion card":"✓ 已放到媽媽的陪伴卡"):(en?"Send voice message":"送出語音留言")}</button></article><article><p>{en?"Needs attention":"需要留意"}</p><div className="no-alert">✓ {en?"No unusual activity right now":"目前沒有異常狀況"}</div><small>{en?"You will only be notified after a missed check-in or a request for help.":"只有未報到或主動求助時才會通知您。"}</small></article></div><button className="family-back" onClick={onBack}>← {en?"Back to senior view":"回到長輩端"}</button></section>;
 }
-
