@@ -1,4 +1,15 @@
 @import "tailwindcss";
+.care-extra,.simple-choices,.mood-answer{margin:16px auto;padding:16px;background:#fffdf6;color:#244739;border:1px solid #bdd4c5;border-radius:20px;line-height:1.6;width:100%;font-size:1.1em}
+.care-extra summary,.qr-local summary{cursor:pointer;font-weight:700;min-height:44px;align-content:center;list-style:disclosure-closed}
+.care-extra[open] summary,.qr-local[open] summary{list-style:disclosure-open}
+.qr-local svg{margin:auto;max-width:100%;height:auto}
+.care-extra button,.simple-choices button,.mood-answer button,.view-switch{border:1px solid #49735e;border-radius:16px;background:#fff;color:#285540;padding:12px 16px;min-height:48px;margin:4px;cursor:pointer;font-weight:700}
+.care-extra button[aria-pressed=true],.care-extra form button{background:#285540;color:white}
+.care-extra form,.simple-choices{display:flex;gap:8px;flex-wrap:wrap;align-items:end}
+.care-extra label,.simple-choices button{flex:1 1 150px;min-width:0}
+.care-extra input{display:block;width:100%;border:1px solid #567964;border-radius:12px;background:white;padding:10px;font-size:1.2em}
+.senior-home.compact-care>:is(.companion-card,.voice-tip,.garden,.today-simple,.daily-tip,.memory-entry,.safe-footer,.care-extra),.compact-care .greeting :is(.voice-speed,.gentle-voice){display:none}
+.senior-home .view-switch{display:block;margin:8px 0 8px auto}
 .family-status.checkin-card{background:linear-gradient(115deg,#eaf5ed 14%,#fff6d9);container-type:inline-size;justify-content:center}
 .checkin-scene{display:flex;align-items:center;justify-content:space-between;gap:8px;flex:1}
 .checkin-copy{min-width:0;overflow-wrap:anywhere}

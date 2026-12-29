@@ -1,8 +1,9 @@
 "use client";
+import { QRCodeSVG } from "qrcode.react";
 import { useEffect, useRef, useState } from "react";
 
 
-type DayRecord={mood?:"happy"|"calm"|"low";earned?:string[];status?:"safe"|"help"|"rest"; time?:string; heart?:boolean; exercise?:boolean; medicine?:boolean};
+type DayRecord={bp?:Reading[];mood?:"happy"|"calm"|"low";earned?:string[];status?:"safe"|"help"|"rest"; time?:string; heart?:boolean; exercise?:boolean; medicine?:boolean};
 type Journal=Record<string,DayRecord>;
 function dayKey(offset=0){
  const date=new Date();date.setDate(date.getDate()+offset);
@@ -44,12 +45,49 @@ async function transfer(code:string,action:"create"|"remove"|"read"|"write",merg
 function grow(saved:Shared,key:string,change:DayRecord){
  const days={...saved.days},before=days[key]||{};
  const next={...before,...change};
+ if(change.bp)next.bp=[...change.bp,...(before.bp||[])].filter((r,i,a)=>a.findIndex(x=>x.id===r.id)===i).sort((a,b)=>b.at-a.at).slice(0,30);
  const events=["status","exercise","heart","mood"] as const;
  const earned=events.filter(k=>next[k]&&!before.earned?.includes(k));
  next.earned=[...(before.earned||[]),...earned];
  days[key]=next;
  for(const date in days)if(date<dayKey(-6))delete days[date];
  return {...saved,days,growth:(saved.growth||0)+earned.length};
+}
+
+type Reading={id:string;at:number;sys:number;dia:number;pulse:number;bt?:boolean};
+function validReading(r:Reading){
+ return [r.sys,r.dia,r.pulse].every(n=>Number.isInteger(n)&&n>=0&&n<=999)&&r.sys>r.dia&&r.dia>0;
+}
+function BP({en,save,entry}:{en:boolean;save:(value:DayRecord)=>boolean;entry:DayRecord}){
+ const [message,setMessage]=useState("");
+ const last=entry.bp?.[0];
+ return <details className="care-extra"><summary>{en?"Record blood pressure":"手動記錄血壓"} {last&&" · "+last.sys+"/"+last.dia}</summary>
+ <p>{en?"Recorded now. Paired devices share readings. Latest 30 per day for 7 days.":"以現在時間記錄，配對後與家人共享。保留近七天，每天最新 30 筆。"}</p>
+ <form onSubmit={event=>{
+   event.preventDefault();
+   const form=event.currentTarget,fields=new FormData(form);
+   const reading={id:crypto.randomUUID(),at:Date.now(),sys:Number(fields.get("sys")),dia:Number(fields.get("dia")),pulse:Number(fields.get("pulse"))};
+   if(!validReading(reading)){setMessage(en?"Check the numbers and their order.":"請核對數字，收縮壓應大於舒張壓。");return}
+   if(!confirm((en?"Record now? ":"確認記錄？ ")+reading.sys+"/"+reading.dia+" mmHg"+(reading.pulse?" · "+reading.pulse+" bpm":"")))return;
+   const ok=save({bp:[reading]});form.reset();setMessage(ok?(en?"Recorded on this device":"已記錄於此裝置"):(en?"Temporary only":"僅暫時保留"));
+ }}>
+ {["sys","dia","pulse"].map((k,i)=><label key={k}>{(en?["Systolic","Diastolic","Pulse (optional)"]:["收縮壓","舒張壓","脈搏（選填）"])[i]} {i===2?"bpm":"mmHg"}<input name={k} type="number" inputMode="numeric" min="1" max="999" required={i!==2}/></label>)}
+ <button>{en?"Save reading":"確認紀錄"}</button></form><p role="status">{message}</p></details>
+}
+function Memories({en,journal}:{en:boolean;journal:Journal}){
+ const [date,select]=useState("");
+ const days=Object.keys(journal).filter(k=>k>=dayKey(-6)&&k<=dayKey()).sort().reverse();
+ const d=journal[date];
+ return <details className="care-extra"><summary>{en?"Memory garden · 7 days":"回憶花園 · 最近七天"}</summary>
+ <p>{days.length?(en?"Choose a flower to revisit a day.":"點一朵花，看看那一天。"):(en?"Your first activity will appear here.":"第一次留下紀錄，就會長出一朵花。")}</p>
+ {days.map((k,i)=><button key={k} aria-pressed={date===k} onClick={()=>select(k)}>{["🌼","🌷","🌻"][i%3]} {k.slice(5).replace("-","/")}</button>)}
+ {d&&days.includes(date)&&<div aria-live="polite"><h3>{date}</h3>
+ {d.status&&<p>{d.time} {labelFor(d.status,en)}</p>}
+ {d.mood&&<p>{({happy:en?"Happy":"開心",calm:en?"Calm":"平靜",low:en?"Low":"低落"})[d.mood]}</p>}
+ {d.exercise&&<p>{en?"Completed a stretch":"完成伸展運動"}</p>}
+ {d.heart&&<p>♥ {en?"Received a heart":"收到家人的愛心"}</p>}
+ {d.medicine&&<p>{en?"Medication recorded":"已記錄用藥"}</p>}
+ {d.bp?.map(r=><p key={r.id}>{new Date(r.at).toTimeString().slice(0,5)}　{r.sys}/{r.dia} mmHg</p>)}</div>}</details>
 }
 
 const jokes = [
@@ -144,6 +182,17 @@ export default function Home() {
   const [storageError,setStorageError]=useState(false);
   const [clock,setClock]=useState("");
   const [room,setRoom]=useState("");
+  const [simple,setSimple]=useState(false);
+  const [more,setMore]=useState(false);
+  const [scan,setScan]=useState(false);
+  useEffect(()=>{
+    const match=location.hash.match(/^#pair=([a-f0-9]{32})$/);
+    if(match){
+      history.replaceState(null,"",location.pathname+location.search);
+      if(localStorage.getItem(roomKey)){alert("已有配對，請先確認目前的家人配對。 Already paired.")}else{setDraft(match[1]);setScan(true);setRole("family");setLoggedIn(true)}
+    }
+    setSimple(localStorage.getItem("warmday.simple")==="yes");
+  },[]);
   const [draft,setDraft]=useState("");
   const [growth,setGrowth]=useState(0);
   const [issue,setIssue]=useState(false);
@@ -203,7 +252,7 @@ export default function Home() {
       const data=await transfer(code,action,action==="create"?()=>({...localData(),profile}):undefined);
       const next=action==="remove"?"":code;
       if(next)localStorage.setItem(roomKey,next);else localStorage.removeItem(roomKey);
-      currentRoom.current=next;setRoom(next);retry.current=[];setCopied(false);setDraft("");failed.current=false;
+      currentRoom.current=next;setScan(false);setRoom(next);retry.current=[];setCopied(false);setDraft("");failed.current=false;
       if(data)save(data,true);
       setIssue(false);setConnected(!!next);
     }catch{setIssue(true)}finally{setBusy(false)}
@@ -375,28 +424,40 @@ export default function Home() {
       <div className="senior-brand"><span>暖</span><div><strong>暖日 WarmDay</strong><small>{language==="en"?(role === "senior" ? "Your caring wellness companion" : "Family Care Center"):(role === "senior" ? "您的貼心健康管家" : "家人照顧者中心")}</small></div></div>
       <div className="header-tools"><div className="font-tools" aria-label="Adjust font size"><button onClick={() => setFontSize(Math.max(.9,fontSize-.1))}>A−</button><span>{language==="en"?"Text":"字體"}</span><button onClick={() => setFontSize(Math.min(1.3,fontSize+.1))}>A＋</button></div><div className="language-tools"><button className={language === "zh" ? "selected" : ""} onClick={() => setLanguage("zh")}>中文</button><button className={language === "en" ? "selected" : ""} onClick={() => setLanguage("en")}>English</button></div><button className="family-entry" onClick={switchRole}><span>{role === "senior" ? "家" : "伴"}</span>{language==="en"?(role === "senior" ? "Family" : "Senior view"):(role === "senior" ? "家人模式" : "回長輩端")}</button><button className="logout-button" onClick={()=>setLoggedIn(false)}>{language==="en"?"Log out":"登出"}</button></div>
     </header>
-    <details className="pairing"><summary>{english?"Family pairing":"家人配對"} · {issue?(english?"Check connection":"請檢查連線"):room?(connected?(english?"Connected":"已連線"):"…"):(english?"This device":"僅此裝置")}</summary>
-      <p>{english?"Only share with trusted family. The code grants read and edit access to seven days of activity, mood, hearts, garden and preferences. Expires after seven days without changes.":"配對碼只給信任的家人。持有者可讀寫七日活動、心情、愛心、花園與設定。連續七天未更新後配對失效。"}</p>
-      {room?<>{role==="senior"&&<><input aria-label="Pairing code" readOnly value={room} onFocus={e=>e.target.select()}/><button onClick={async()=>{try{await navigator.clipboard.writeText(room);setCopied(true)}catch{setCopied(false)}}}>{copied?(english?"Copied":"已複製"):(english?"Copy private code":"複製私人配對碼")}</button></>}
-      <button disabled={busy} onClick={()=>{if(confirm(english?"Erase shared copy and stop syncing on both devices? Local copies remain.":"刪除雲端副本並中止雙方同步？各裝置仍保留本機紀錄。"))pair("remove")}}>{english?"End pairing":"解除配對"}</button></>:role==="senior"?<button disabled={busy} onClick={()=>pair("create")}>{english?"Share my records and create code":"同意分享並建立配對碼"}</button>:<><input aria-label="Pairing code" autoComplete="off" value={draft} placeholder={english?"Paste senior’s code":"貼上長輩的配對碼"} onChange={e=>setDraft(e.target.value)}/><button disabled={busy||!draft} onClick={()=>{if(confirm(english?"Replace this browser’s care records with the senior’s records?":"使用長輩的資料取代此瀏覽器的陪伴紀錄與設定？"))pair("read")}}>{english?"Pair":"確認配對"}</button></>}
+    <details className="pairing" open={scan} onToggle={e=>{if(!e.currentTarget.open)setScan(false)}}><summary>{english?"Family pairing":"家人配對"} · {issue?(english?"Check connection":"請檢查連線"):room?(connected?(english?"Connected":"已連線"):"…"):(english?"This device":"僅此裝置")}</summary>
+      <p>{english?"Only share with trusted family. The code grants read and edit access to seven days of activity, blood pressure, mood, hearts, garden and preferences. Expires after seven days without changes.":"配對碼只給信任的家人。持有者可讀寫七日活動、血壓、心情、愛心、花園與設定。連續七天未更新後配對失效。"}</p>
+      {room?<>{role==="senior"&&<><details className="qr-local"><summary>{english?"Show private QR code":"顯示私人配對 QR Code"}</summary>
+ <QRCodeSVG value={"https://warmday-sydney.sydneyhuang614.chatgpt.site/#pair="+room} size={204} marginSize={4}/>
+ <p>{english?"Scan with the family phone camera and confirm. Keep this code private.":"請家人用手機相機掃描，開啟後按確認配對。請勿公開此碼或截圖。"}</p></details><input aria-label="Pairing code" readOnly value={room} onFocus={e=>e.target.select()}/><button onClick={async()=>{try{await navigator.clipboard.writeText(room);setCopied(true)}catch{setCopied(false)}}}>{copied?(english?"Copied":"已複製"):(english?"Copy private code":"複製私人配對碼")}</button></>}
+      <button disabled={busy} onClick={()=>{if(confirm(english?"Erase shared copy and stop syncing on both devices? Local copies remain.":"刪除雲端副本並中止雙方同步？各裝置仍保留本機紀錄。"))pair("remove")}}>{english?"End pairing":"解除配對"}</button></>:role==="senior"?<button disabled={busy} onClick={()=>pair("create")}>{english?"Share my records and create code":"同意分享並建立配對碼"}</button>:<><input aria-label="Pairing code" autoComplete="off" value={draft} placeholder={english?"Paste senior’s code":"貼上長輩的配對碼"} onChange={e=>setDraft(e.target.value)}/><button disabled={busy||!draft} onClick={()=>{if(confirm(english?"Replace this browser’s care records with the senior’s records?":"確認來自您信任的長輩？配對會共享血壓等資料，並取代本機陪伴紀錄與設定。"))pair("read")}}>{english?"Pair":"確認配對"}</button></>}
     </details>
     {issue&&<div className="warm-note" role="alert">{english?"Sync unavailable. Check the code and network.":"同步未完成，請確認配對碼及網路。"}{room&&<button onClick={()=>{failed.current=false;const tasks=retry.current.splice(0);tasks.forEach(fn=>queue(room,fn));queue(room)}}>{english?"Retry":"重試"}</button>}</div>}
 
     {storageError&&<p role="alert">{english?"Changes only kept temporarily":"瀏覽器無法儲存，資料僅暫時保留"}</p>}
     {role==="senior"&&entry.heart&&<div role="status" className="warm-note">♥ {contact}{english?" saw your check-in!":"看到你的平安報到了！"}</div>}
     {role === "family" ? <FamilyView journal={journal} today={today} updateCare={updateCare} language={language} profile={profile} onProfileChange={setProfile} onBack={switchRole} onSendMessage={setFamilyMessage}/> : <>
-      {mode === "home" && <section className="senior-home">
+      {mode === "home" && <section className={"senior-home"+(simple&&!more?" compact-care":"")}>
+        <button className="view-switch" aria-pressed={simple} onClick={()=>{setSimple(!simple);setMore(false);localStorage.setItem("warmday.simple",simple?"no":"yes")}}>{simple?(english?"Full view":"切回完整模式"):(english?"Simple view":"極簡模式")}</button>
         <div className="greeting"><p>{today}</p><h1>{t.hello}</h1><h2>{t.ask}</h2><button className="gentle-voice" onClick={() => night||clock>="12:00"||profile.seniorName!=="王奶奶"?speak(t.hello+t.ask,false):language==="en"?playRecordedVoice("/audio/warmday/greeting-en.mp3",`${t.hello} ${t.ask}`):playRecordedVoice("/audio/warmday/greeting-gemini-v1.wav",`${t.hello}${t.ask}`)}>🔊 {language==="en"?"Read aloud":"自然女聲朗讀"}</button><div className="voice-speed" aria-label="Voice speed"><span>{language==="en"?"Voice speed":"系統語音速度"}</span>{([['slow',language==="en"?'Slow':'慢慢說'],['normal',language==="en"?'Normal':'一般速度'],['quick',language==="en"?'A little faster':'稍快一點']] as const).map(([value,label])=><button key={value} className={voiceRate===value?'selected':''} onClick={()=>setVoiceRate(value)}>{label}</button>)}</div></div>
         <section className="companion-card" aria-label={language==="en"?"Today's companion message":"今日陪伴卡"}><div className="companion-avatar">芳</div><div><p>{language==="en"?`Today's companion · ${contact}`:`今天的陪伴・${contact}`}</p><h2>「{language==="en"?"Mom, it is a little cool this morning. Remember to wear another layer. I will call you tonight.":familyMessage}」</h2><small>{language==="en"?"No need to reply. Just listen and take your time.":"不用回覆，聽到就好。"}</small></div><button onClick={()=>playRecordedVoice(familyAudioPath(familyMessage),`${contact}說：${familyMessage}`)}>▶ {language==="en"?`Listen to ${contact}`:`聽${contact}說`}</button></section>
         <div className="one-tap-actions"><button className="checkin-button" onClick={reportSafe}><span className="mic-circle">✓</span><span><strong>{t.safe}</strong><small>{t.safeHint}</small></span><b>›</b></button><button className="help-button" onClick={() => setMode("checkin")}><span>♥</span><strong>{t.help}</strong></button><button className="call-family-button" onClick={()=>setCallOpen(true)}><span>☎</span><strong>{language==="en"?`Call ${contact}`:`打給${contact}`}</strong><small>{language==="en"?"One tap to contact family":"一按就能聯絡家人"}</small></button></div><button className="rest-today" onClick={takeRest}>☁ {language==="en"?"I want to rest today, and that's okay":"今天想休息，不做也沒關係"}</button>
         <button className={sosHolding?"sos-hold holding":"sos-hold"} onPointerDown={startSos} onPointerUp={cancelSos} onPointerLeave={cancelSos} onPointerCancel={cancelSos} onKeyDown={event=>{if(event.key==="Enter"||event.key===" ")startSos()}} onKeyUp={cancelSos} onContextMenu={event=>event.preventDefault()}><span>＋</span><strong>{language==="en"?(sosHolding?"Keep holding…":"Hold 3 seconds for emergency help"):(sosHolding?"請繼續按住…":"緊急求助・長按 3 秒")}</strong><small>{language==="en"?"Release to cancel":"放開就會取消，避免誤觸"}</small></button>
+        {simple&&<div className="simple-choices">
+          <button onClick={()=>speak(english?"Medication reminder at "+profile.medicineTime+". You can stretch when ready.":"用藥提醒時間是"+profile.medicineTime+"。有空時，可以做做伸展。",false)}>{english?"Hear reminders":"聽今天的提醒"}</button>
+          <button onClick={()=>setCallOpen(true)}>{english?"Contact family (demo)":"聯絡家人（示範）"}</button>
+          <button aria-expanded={more} onClick={()=>setMore(!more)}>{more?(english?"Show less":"收起功能"):(english?"More":"更多功能")}</button></div>}
         <div className="voice-tip"><span>🌿</span><p><strong>{t.noForm}</strong><br/>{t.noFormHint}</p></div>
         <section className="garden">
           <div><span aria-hidden="true">{["🪴","🌱","🌿","🌷","🌻"][Math.min(4,growth)]}</span><div><h2>{english?"My little garden":"暖日小花園"}</h2><p>{english?"Check-ins, moods, stretches and hearts help it grow. Rest anytime.":"報到、心情、伸展和愛心都能養花。休息也不會枯萎。"}</p></div></div>
           <p>{english?"Sunshine collected":"累積陽光"} ☀ {growth}　{growth>=4?"🌼 × "+Math.floor(growth/4):""}</p>
           <h3>{english?"How do you feel? Optional":"今天心情如何？想說再選就好"}</h3>
           <div className="moods">{(["happy","calm","low"] as const).map((m,i)=><button key={m} aria-pressed={entry.mood===m} onClick={()=>updateCare({mood:m})}>{["😊","😌","😔"][i]} {(english?["Happy","Calm","Low"]:["開心","平靜","低落"])[i]}</button>)}</div>
+          {entry.mood&&<div className="mood-answer" role="status"><p>{({happy:english?"What a lovely day! Want a joke?":"今天心情真好，想聽個笑話嗎？",calm:english?"Enjoy this quiet moment.":"慢慢來，享受這段安靜的時光。",low:english?"Take your time. Would you like to reach out?":"今天辛苦了。想找家人聊聊嗎？"})[entry.mood]}</p>
+          {entry.mood==="happy"&&<button onClick={()=>speak(jokes[Math.floor(Math.random()*jokes.length)],false)}>{english?"Listen":"聽笑話"}</button>}
+          {entry.mood==="low"&&<button onClick={()=>setMode("checkin")}>{english?"See help options":"看看求助選項"}</button>}</div>}
+          <Memories en={english} journal={journal}/>
         </section>
+        <BP en={english} entry={entry} save={updateCare}/>
         <section className="today-simple"><div className="today-title"><div><p>{language==="en"?"Today's gentle reminders":"今天的小提醒"}</p><h2>{language==="en"?"Three simple things":"簡單三件事"}</h2></div><span>{language==="en"?"Completed":"已完成"} {Number(!!entry.medicine)+(completedExercises.length===exercises.length?1:0)}／3</span></div><div className="simple-tasks"><button className={"simple-task exercise-task"+(entry.medicine?" task-done":"")} onClick={()=>updateCare({medicine:!entry.medicine})}><span>{entry.medicine?"✓":"+"}</span><div><time>{profile.medicineTime}</time><h3>{english?"Medication":"用藥紀錄"}</h3></div><b>{entry.medicine?(english?"Recorded · Undo":"已記錄，按此取消"):clock>=profile.medicineTime?(english?"Time to check":"時間到了，請確認"):(english?"Not recorded":"尚未記錄")}</b></button><article className="simple-task"><span>{language==="en"?"BP":"壓"}</span><div><time>09:30</time><h3>{language==="en"?"Check blood pressure":"量一次血壓"}</h3></div><b>{language==="en"?"Later":"等等做"}</b></article><button className={completedExercises.length===exercises.length?"simple-task exercise-task task-done":"simple-task exercise-task"} onClick={()=>setExerciseOpen(true)}><span>{completedExercises.length===exercises.length?"✓":language==="en"?"Move":"動"}</span><div><time>15:00</time><h3>{language==="en"?"Gentle stretches":"伸展運動"}</h3></div><b>{completedExercises.length===exercises.length?(language==="en"?"Done":"已完成"):(language==="en"?`${completedExercises.length} of ${exercises.length} exercises`:`${completedExercises.length}／${exercises.length} 個動作 ›`)}</b></button></div></section>
         <section className={tipOpen?"daily-tip open":"daily-tip"}><span className="tip-mark">{language==="en"?"Tip":"知"}</span><div><p>{language==="en"?"Today's wellness tip":"今天懂一點"}</p><h3>{language==="en"?"Move your ankles before standing after sitting":"坐久了，起身前先動動腳踝"}</h3>{tipOpen&&<div className="tip-detail">{language==="en"?"Gently circle each ankle a few times. Hold the chair and stand up slowly.":"雙腳輪流輕輕轉動幾圈，準備站起時扶穩椅子，慢慢來就好。"}<small>{language==="en"?"General wellness reminder. Follow medical advice if you feel unwell.":"一般生活提醒；若有不適，請依醫療人員建議。"}</small></div>}</div><button onClick={()=>setTipOpen(!tipOpen)}>{tipOpen?(language==="en"?"Close":"收起"):(language==="en"?"View":"看一下")}</button></section>
         <section className="memory-entry"><span>{language==="en"?"Play":"玩"}</span><div><p>{language==="en"?"A little memory moment":"回憶小時光"}</p><h3>{language==="en"?"Would you like a gentle matching game?":"今天要不要輕鬆配對？"}</h3><small>{language==="en"?"No score and no timer. It is okay not to play.":"沒有分數、沒有倒數，不想玩也沒關係。"}</small></div><button onClick={()=>setGameOpen(true)}>{language==="en"?"Play":"玩一下"}</button></section>
@@ -429,13 +490,10 @@ function FamilyView({journal,today,updateCare,language,profile,onProfileChange,o
   const [selectedMessage,setSelectedMessage]=useState("今天也要慢慢來喔，記得喝水。");
   const [messageSent,setMessageSent]=useState(false);
   const [profileSaved,setProfileSaved]=useState(false);
-  const [readings,setReadings]=useState([
-    {date:"8/20 09:35",sys:128,dia:76,pulse:72},
-    {date:"8/19 09:42",sys:131,dia:78,pulse:70},
-    {date:"8/18 09:28",sys:126,dia:75,pulse:73},
-  ]);
+  const readings=Object.entries(journal).filter(([k])=>k>=dayKey(-6)).flatMap(([,v])=>v.bp||[]).sort((a,b)=>b.at-a.at);
+  const pretty=(r:Reading)=>new Date(r.at).toLocaleString(en?"en-US":"zh-TW",{month:"numeric",day:"numeric",hour:"2-digit",minute:"2-digit",hour12:false});
   function decodeSfloat(value:number){const mantissa=value&0x0fff;const exponent=value>>12;const signedMantissa=mantissa>=0x0800?mantissa-0x1000:mantissa;const signedExponent=exponent>=8?exponent-16:exponent;return signedMantissa*Math.pow(10,signedExponent)}
-  function handleMeasurement(event:Event){const target=event.target as {value?:DataView};const data=target.value;if(!data||data.byteLength<7)return;const flags=data.getUint8(0);const kiloPascal=(flags&1)!==0;let sys=decodeSfloat(data.getUint16(1,true));let dia=decodeSfloat(data.getUint16(3,true));if(kiloPascal){sys*=7.50062;dia*=7.50062}let offset=7;if(flags&2)offset+=7;let pulse=0;if((flags&4)&&data.byteLength>=offset+2)pulse=Math.round(decodeSfloat(data.getUint16(offset,true)));setReadings(current=>[{date:en?"Just now":"剛剛",sys:Math.round(sys),dia:Math.round(dia),pulse},...current])}
+  function handleMeasurement(event:Event){const target=event.target as {value?:DataView};const data=target.value;if(!data||data.byteLength<7)return;const flags=data.getUint8(0);const kiloPascal=(flags&1)!==0;let sys=decodeSfloat(data.getUint16(1,true));let dia=decodeSfloat(data.getUint16(3,true));if(kiloPascal){sys*=7.50062;dia*=7.50062}let offset=7;if(flags&2)offset+=7;let pulse=0;if((flags&4)&&data.byteLength>=offset+2)pulse=Math.round(decodeSfloat(data.getUint16(offset,true)));const reading={id:crypto.randomUUID(),at:Date.now(),sys:Math.round(sys),dia:Math.round(dia),pulse,bt:true};if(validReading(reading))updateCare({bp:[reading]})}
   async function connectBloodPressure(){
     const bluetooth=(navigator as unknown as {bluetooth?:{requestDevice:(options:unknown)=>Promise<any>}}).bluetooth;
     if(!bluetooth){setConnection("unsupported");return}setConnection("connecting");
@@ -471,8 +529,8 @@ function FamilyView({journal,today,updateCare,language,profile,onProfileChange,o
       </div>
       {entry.status==="safe"&&<button className="save-profile" disabled={entry.heart} onClick={()=>updateCare({heart:true})}>♥ {entry.heart?(en?"You sent a heart to ":"已送出愛心給 ")+profile.seniorName:(en?"Send a heart":"回個愛心")}</button>}
     </article>
-    <article className="family-status"><p>{profile.medicineTime} {en?"Medication":"用藥提醒"}</p><h2>{entry.medicine?(en?"Recorded":"已記錄"):(en?"No record":"尚無紀錄")}</h2></article><article className="family-status"><p>{en?"Blood pressure (demo before pairing)":"血壓（連線前為範例）"}</p><h2>{readings[0].sys} / {readings[0].dia}</h2><strong className="stable">{en?"Latest reading":"最新紀錄"}</strong><small>{readings[0].date}</small></article></div>
-    <section className="pressure-panel"><div className="pressure-head"><div><p>{en?"Bluetooth blood pressure records":"藍牙血壓紀錄"}</p><h2>{en?"Every reading is shared with family automatically":"每一次測量，自動讓家人看見"}</h2><small>{en?"For daily records only. Contact a medical professional if you feel unwell.":"僅供日常紀錄；身體不適時請聯絡醫療人員。"}</small></div><button className={`connect-device ${connection}`} onClick={connectBloodPressure} disabled={connection==="connecting"||connection==="connected"}>{connection==="connecting"?(en?"Searching…":"正在尋找…"):connection==="connected"?`✓ ${en?"Connected":"已連接"} ${deviceName}`:(en?"＋ Connect monitor":"＋ 連接血壓計")}</button></div>{connection==="unsupported"&&<div className="device-message warning">{en?"This browser does not support Bluetooth. Please use a Web Bluetooth browser or the mobile app.":"此瀏覽器不支援藍牙連線，請使用支援 Web Bluetooth 的瀏覽器或手機 App。"}</div>}{connection==="failed"&&<div className="device-message warning">{en?"Unable to connect. Make sure Bluetooth is enabled and the monitor uses the standard blood pressure service.":"無法連線。請確認血壓計已開啟藍牙，且採用標準血壓服務。"}</div>}<div className="pressure-table"><div className="pressure-row pressure-labels"><span>{en?"Time":"測量時間"}</span><span>{en?"Systolic":"收縮壓"}</span><span>{en?"Diastolic":"舒張壓"}</span><span>{en?"Pulse":"脈搏"}</span></div>{readings.map(item=><div className="pressure-row" key={item.date}><strong>{item.date}</strong><span><b>{item.sys}</b> mmHg</span><span><b>{item.dia}</b> mmHg</span><span><b>{item.pulse||"—"}</b> bpm</span></div>)}</div></section>
+    <article className="family-status"><p>{profile.medicineTime} {en?"Medication":"用藥提醒"}</p><h2>{entry.medicine?(en?"Recorded":"已記錄"):(en?"No record":"尚無紀錄")}</h2></article><article className="family-status"><p>{en?"Latest blood pressure":"最近血壓"}</p>{readings.length?<><h2>{readings[0].sys} / {readings[0].dia} mmHg</h2><small>{pretty(readings[0])}</small></>:<h2>{en?"No readings":"尚無紀錄"}</h2>}</article></div>
+    <section className="pressure-panel"><div className="pressure-head"><div><p>{en?"Blood pressure records":"血壓紀錄"}</p><h2>{en?"7 days · Shared when paired":"最近七天 · 配對後同步"}</h2><small>{en?"For daily records only. Contact a medical professional if you feel unwell.":"僅供日常紀錄；身體不適時請聯絡醫療人員。"}</small></div><button className={`connect-device ${connection}`} onClick={()=>{if(confirm(en?"Pairing shares monitor readings with family. Connect?":"配對後藍牙血壓讀值會與家人共享。要連接血壓計嗎？"))connectBloodPressure()}} disabled={connection==="connecting"||connection==="connected"}>{connection==="connecting"?(en?"Searching…":"正在尋找…"):connection==="connected"?`✓ ${en?"Connected":"已連接"} ${deviceName}`:(en?"＋ Connect monitor":"＋ 連接血壓計")}</button></div>{connection==="unsupported"&&<div className="device-message warning">{en?"This browser does not support Bluetooth. Please use a Web Bluetooth browser or the mobile app.":"此瀏覽器不支援藍牙連線，請使用支援 Web Bluetooth 的瀏覽器或手機 App。"}</div>}{connection==="failed"&&<div className="device-message warning">{en?"Unable to connect. Make sure Bluetooth is enabled and the monitor uses the standard blood pressure service.":"無法連線。請確認血壓計已開啟藍牙，且採用標準血壓服務。"}</div>}<BP en={en} save={updateCare} entry={entry}/><div className="pressure-table"><div className="pressure-row pressure-labels"><span>{en?"Time":"測量時間"}</span><span>{en?"Systolic":"收縮壓"}</span><span>{en?"Diastolic":"舒張壓"}</span><span>{en?"Pulse":"脈搏"}</span></div>{readings.map(item=><div className="pressure-row" key={item.id}><strong>{pretty(item)} · {item.bt?(en?"Device":"藍牙"):(en?"Manual":"手動")}</strong><span><b>{item.sys}</b> mmHg</span><span><b>{item.dia}</b> mmHg</span><span><b>{item.pulse||"—"}</b> bpm</span></div>)}</div></section>
     <section className="weekly-trend"><div className="trend-head"><div><p>{en?"Last seven days":"最近七天"}</p><h2>{profile.seniorName} · {en?"Daily activity":"每日紀錄"}</h2><small>{en?"Latest status per day":"近七天的每日最後狀態"}</small></div></div>
     {days.map(day=><div key={day} style={{display:"flex",justifyContent:"space-between",gap:8,flexWrap:"wrap",padding:"12px 0",borderBottom:"1px solid #d5e3db"}}><strong>{day.slice(5).replace("-","/")}</strong><span>{labelFor(journal[day]?.status,en)}</span><span>{journal[day]?.exercise?(en?"Stretch ✓":"伸展 ✓"):"—"}</span></div>)}</section>
     <section className="personal-panel"><div><p>{en?"Personal companion settings":"個人化陪伴設定"}</p><h2>{en?"Make WarmDay feel familiar":"讓暖日更像家人做的"}</h2><small>{en?"Changes stay simple and can be adjusted anytime.":"只設定常用內容，之後隨時可以修改。"}</small></div><div className="personal-form"><label>{en?"Senior's preferred name":"長輩稱呼"}<input value={profile.seniorName} onChange={event=>{onProfileChange({...profile,seniorName:event.target.value});setProfileSaved(false)}}/></label><label>{en?"Family contact":"家人稱呼"}<input value={profile.caregiverName} onChange={event=>{onProfileChange({...profile,caregiverName:event.target.value});setProfileSaved(false)}}/></label><label>{en?"Medicine reminder":"吃藥提醒時間"}<input type="time" value={profile.medicineTime} onChange={event=>{onProfileChange({...profile,medicineTime:event.target.value});setProfileSaved(false)}}/></label><label>{en?"Favorite joke type":"喜歡的笑話"}<select value={profile.jokeStyle} onChange={event=>{onProfileChange({...profile,jokeStyle:event.target.value});setProfileSaved(false)}}><option value="諧音笑話">{en?"Wordplay":"諧音笑話"}</option><option value="生活笑話">{en?"Everyday jokes":"生活笑話"}</option><option value="全部隨機">{en?"Surprise me":"全部隨機"}</option></select></label></div><button className="save-profile" onClick={()=>setProfileSaved(updateCare({},true))}>{profileSaved?(en?"✓ Saved on device":"✓ 已儲存於本機"):(en?"Save companion settings":"儲存陪伴設定")}</button></section>

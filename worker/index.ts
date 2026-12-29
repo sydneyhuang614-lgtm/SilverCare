@@ -34,7 +34,7 @@ const worker = {
     if(url.pathname==="/api/care"){
       const reply=(status:number,data:unknown={})=>Response.json(data,{status,headers:{"Cache-Control":"no-store"}});
       if(request.method!=="POST"||request.headers.get("Origin")!==url.origin)return reply(403);
-      if(Number(request.headers.get("Content-Length"))>32000)return reply(413);
+      if(Number(request.headers.get("Content-Length"))>150000)return reply(413);
       const body=await request.json().catch(()=>null) as {token:string;action:string;payload:string;previous:string}|null;
       if(!body||typeof body.token!=="string"||!/^\w{64}$/.test(body.token))return reply(400);
       const id=Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(body.token))),v=>v.toString(16).padStart(2,"0")).join("");
@@ -48,7 +48,7 @@ const worker = {
         await db.prepare("DELETE FROM care_rooms WHERE id=?").bind(id).run();
         return reply(200);
       }
-      if(typeof body.payload!=="string"||body.payload.length>14000)return reply(400);
+      if(typeof body.payload!=="string"||body.payload.length>70000)return reply(400);
       const stmt=body.action==="create"
         ?db.prepare("INSERT OR IGNORE INTO care_rooms(id,payload,expires) VALUES(?,?,?)").bind(id,body.payload,end)
         :body.action==="write"&&typeof body.previous==="string"
