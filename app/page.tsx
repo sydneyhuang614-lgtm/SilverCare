@@ -442,9 +442,35 @@ function FamilyView({journal,today,updateCare,language,profile,onProfileChange,o
     try{const device=await bluetooth.requestDevice({filters:[{services:["blood_pressure"]}],optionalServices:["blood_pressure"]});setDeviceName(device.name||(en?"Bluetooth monitor":"藍牙血壓計"));const server=await device.gatt?.connect();const service=await server?.getPrimaryService("blood_pressure");const characteristic=await service?.getCharacteristic("blood_pressure_measurement");await characteristic?.startNotifications();characteristic?.addEventListener("characteristicvaluechanged",handleMeasurement);setConnection("connected")}catch(error){if((error as Error).name==="NotFoundError")setConnection("idle");else setConnection("failed")}
   }
   return <section className="family-dashboard"><div className="family-welcome"><div><p>{en?"Family caregiver view":"家人照顧者端"}</p><h1>{en?`Good morning, ${contact}`:`早安，${contact}`}</h1><h2>{en?"Pair devices above to share activity and hearts.":"上方「家人配對」可同步活動和愛心。"}</h2></div><span className="all-good">{label}</span></div>
-    <div className="family-grid"><article className="family-status main-status"><p>{profile.seniorName}</p><h2>{entry.time} {label}</h2>
-      {entry.mood&&<p>{en?"Mood":"心情"} · {({happy:en?"Happy":"開心",calm:en?"Calm":"平靜",low:en?"Low":"低落"})[entry.mood]}</p>}
-    {entry.status==="safe"&&<button className="save-profile" disabled={entry.heart} onClick={()=>updateCare({heart:true})}>♥ {entry.heart?(en?"Heart sent":"已回應"):(en?"Send a heart":"回個愛心")}</button>}</article>
+    <div className="family-grid"><article className="family-status main-status checkin-card">
+      <div className="checkin-scene">
+        <div className="checkin-copy">
+          <p>{profile.seniorName}</p>
+          <h2>{entry.time} {label}</h2>
+          {entry.mood&&<span className="mood-tag">{en?"Mood":"今日心情"} · {({happy:en?"Happy":"開心",calm:en?"Calm":"平靜",low:en?"Low":"低落"})[entry.mood]}</span>}
+        </div>
+        <svg className="mood-landscape" viewBox="0 0 220 140" aria-hidden="true">
+          <g transform="translate(118 58)" strokeLinecap="round">
+            {Array.from({length:12},(_,i)=><path key={i} transform={"rotate("+i*30+")"} d="M0 -42V-49" stroke="#e3a041" strokeWidth="4"/>)}
+            <circle r="35" fill={entry.mood==="low"?"#eed398":"#ffce62"}/>
+            <g fill="#ef9966"><ellipse cx="-20" cy="7" rx="6" ry="3.5"/><ellipse cx="20" cy="7" rx="6" ry="3.5"/></g>
+            <g stroke="#62442e" fill="none" strokeWidth="3">
+              <path d={entry.mood==="happy"?"M-18 0q5-9 10 0M8 0q5-9 10 0":entry.mood==="calm"?"M-18 -2q5 6 10 0M8 -2q5 6 10 0":"M-13 -4v4M13 -4v4"}/>
+              <path d={entry.mood==="low"?"M-6 13Q0 6 6 13":entry.mood==="happy"?"M-8 8Q0 20 8 8":"M-5 10Q0 13 5 10"}/>
+            </g>
+          </g>
+          <path fill="#c7dfca" d="M4 125Q53 64 123 104Q178 63 216 104L216 132H4Z"/>
+          <path fill="#89b99b" d="M4 125Q55 94 110 113T216 104V132H4Z"/>
+          {[[39,86],[69,104],[178,89],[197,110]].map(([x,y],i)=><g key={x} transform={"translate("+x+" "+y+")"}>
+            <path d="M0 0V50" stroke="#387358" strokeWidth="3" strokeDasharray={(130-y)+" 150"}/>
+            <path fill="#387358" d="M0 20Q-15 18 -14 9Q-4 9 0 20M0 15Q3 5 13 6Q12 14 0 15"/>
+            {Array.from({length:6},(_,j)=><ellipse key={j} transform={"rotate("+j*60+")"} cy="-7" rx="4.6" ry="6" fill={i%2?"#fff9dc":"#ed916f"}/>)}
+            <circle r="4.5" fill="#ffcf53"/>
+          </g>)}
+        </svg>
+      </div>
+      {entry.status==="safe"&&<button className="save-profile" disabled={entry.heart} onClick={()=>updateCare({heart:true})}>♥ {entry.heart?(en?"You sent a heart to ":"已送出愛心給 ")+profile.seniorName:(en?"Send a heart":"回個愛心")}</button>}
+    </article>
     <article className="family-status"><p>{profile.medicineTime} {en?"Medication":"用藥提醒"}</p><h2>{entry.medicine?(en?"Recorded":"已記錄"):(en?"No record":"尚無紀錄")}</h2></article><article className="family-status"><p>{en?"Blood pressure (demo before pairing)":"血壓（連線前為範例）"}</p><h2>{readings[0].sys} / {readings[0].dia}</h2><strong className="stable">{en?"Latest reading":"最新紀錄"}</strong><small>{readings[0].date}</small></article></div>
     <section className="pressure-panel"><div className="pressure-head"><div><p>{en?"Bluetooth blood pressure records":"藍牙血壓紀錄"}</p><h2>{en?"Every reading is shared with family automatically":"每一次測量，自動讓家人看見"}</h2><small>{en?"For daily records only. Contact a medical professional if you feel unwell.":"僅供日常紀錄；身體不適時請聯絡醫療人員。"}</small></div><button className={`connect-device ${connection}`} onClick={connectBloodPressure} disabled={connection==="connecting"||connection==="connected"}>{connection==="connecting"?(en?"Searching…":"正在尋找…"):connection==="connected"?`✓ ${en?"Connected":"已連接"} ${deviceName}`:(en?"＋ Connect monitor":"＋ 連接血壓計")}</button></div>{connection==="unsupported"&&<div className="device-message warning">{en?"This browser does not support Bluetooth. Please use a Web Bluetooth browser or the mobile app.":"此瀏覽器不支援藍牙連線，請使用支援 Web Bluetooth 的瀏覽器或手機 App。"}</div>}{connection==="failed"&&<div className="device-message warning">{en?"Unable to connect. Make sure Bluetooth is enabled and the monitor uses the standard blood pressure service.":"無法連線。請確認血壓計已開啟藍牙，且採用標準血壓服務。"}</div>}<div className="pressure-table"><div className="pressure-row pressure-labels"><span>{en?"Time":"測量時間"}</span><span>{en?"Systolic":"收縮壓"}</span><span>{en?"Diastolic":"舒張壓"}</span><span>{en?"Pulse":"脈搏"}</span></div>{readings.map(item=><div className="pressure-row" key={item.date}><strong>{item.date}</strong><span><b>{item.sys}</b> mmHg</span><span><b>{item.dia}</b> mmHg</span><span><b>{item.pulse||"—"}</b> bpm</span></div>)}</div></section>
     <section className="weekly-trend"><div className="trend-head"><div><p>{en?"Last seven days":"最近七天"}</p><h2>{profile.seniorName} · {en?"Daily activity":"每日紀錄"}</h2><small>{en?"Latest status per day":"近七天的每日最後狀態"}</small></div></div>

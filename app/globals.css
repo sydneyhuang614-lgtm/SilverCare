@@ -1,4 +1,13 @@
 @import "tailwindcss";
+.family-status.checkin-card{background:linear-gradient(115deg,#eaf5ed 14%,#fff6d9);container-type:inline-size;justify-content:center}
+.checkin-scene{display:flex;align-items:center;justify-content:space-between;gap:8px;flex:1}
+.checkin-copy{min-width:0;overflow-wrap:anywhere}
+.checkin-copy p{color:#41624f}
+.checkin-copy h2{margin:8px 0 12px;line-height:1.35}
+.mood-tag{display:inline-block;padding:4px 12px;background:#ffffffbf;border-radius:18px;color:#305a45;font-weight:700}
+.mood-landscape{width:42%;max-width:215px;flex:none;display:block}
+.checkin-card .save-profile:disabled{background:#d1e8d9;color:#23533f;cursor:default}
+@container(max-width:320px){.mood-landscape{width:32%}.checkin-copy h2{font-size:1.2em}}
 .pairing,.garden{margin:16px auto;padding:16px 20px;border:1px solid #bbcebb;border-radius:22px;background:#fffdf6;color:#244739;max-width:960px;font-size:1.1rem;line-height:1.55}
 .pairing{margin:4px clamp(12px,5vw,72px) 4px auto;width:fit-content;max-width:calc(100% - 24px);padding:0 14px;border-radius:24px;font-size:calc(1rem * var(--font-scale,1))}
 .pairing summary{display:list-item;cursor:pointer;font-weight:600;min-height:44px;align-content:center;line-height:1.4;list-style:disclosure-closed}
